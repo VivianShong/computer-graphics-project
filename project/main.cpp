@@ -35,8 +35,9 @@ static const char *botModelPath = "../project/model/bot/bot.gltf";
 static const char *botVertPath = "../project/shader/bot.vert";
 static const char *botFragPath = "../project/shader/bot.frag";
 
-// Camera (character is about 180 units tall, feet at y = 0)
+
 // Bot mesh is modelled centred at about (-280, -15, 0) (glTF POSITION min/max), so aim straight at it
+static const glm::vec3 botCentre(-280.0f, -15.0f, 0.0f);
 static const glm::vec3 kEyeCenter(-280.0f, -15.0f, 400.0f);
 static const glm::vec3 kLookAt(-280.0f, -15.0f, 0.0f);
 static const glm::vec3 kUp(0.0f, 1.0f, 0.0f);
@@ -646,6 +647,13 @@ int main(void)
 
 	Character bot;
 	bot.initialize();
+
+	// Applied bottom to top: move centre to origin, turn around, move back
+	glm::mat4 botModel(1.0f);
+	botModel = glm::translate(botModel, botCentre);
+	botModel = glm::rotate(botModel, glm::radians(180.0f), kUp);
+	botModel = glm::translate(botModel, -botCentre);
+	bot.modelMatrix = botModel;
 
 	glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV),
 		(float)kWindowWidth / kWindowHeight, kZNear, kZFar);
