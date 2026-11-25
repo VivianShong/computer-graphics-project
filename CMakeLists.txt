@@ -21,6 +21,7 @@ include_directories(
 
 add_executable(project_main
 	project/main.cpp
+	project/render/shader.cpp
 )
 target_link_libraries(project_main
 	${OPENGL_LIBRARY}
