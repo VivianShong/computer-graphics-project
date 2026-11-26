@@ -320,13 +320,22 @@ struct Character {
 				glm::vec3 translation0, translation1;
 				memcpy(&translation0, outputPtr + keyframeIndex * 3 * sizeof(float), 3 * sizeof(float));
 				memcpy(&translation1, outputPtr + nextIndex * 3 * sizeof(float), 3 * sizeof(float));
-				glm::vec3 translation = glm::mix(translation0, translation1, t);;
+				glm::vec3 translation = glm::mix(translation0, translation1, t);
+				if (model.nodes[targetNodeIndex].name == "Hips") {
+					// Jog on the spot: drop sideways/forward travel, keep the vertical bounce
+					translation.x = 0.0f;
+					translation.z = 0.0f;
+				}
 				nodeTransforms[targetNodeIndex] = glm::translate(nodeTransforms[targetNodeIndex], translation);
 			} else if (channel.target_path == "rotation") {
 				glm::quat rotation0, rotation1;
 				memcpy(&rotation0, outputPtr + keyframeIndex * 4 * sizeof(float), 4 * sizeof(float));
 				memcpy(&rotation1, outputPtr + nextIndex * 4 * sizeof(float), 4 * sizeof(float));
 				glm::quat rotation = glm::slerp(rotation0, rotation1, t);
+				if (model.nodes[targetNodeIndex].name == "Hips") {
+					// Drop the whole Hips rotation (turn, lean and sway) so the body stays upright and facing one way
+					rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+				}
 				nodeTransforms[targetNodeIndex] *= glm::mat4_cast(rotation);
 			} else if (channel.target_path == "scale") {
 				glm::vec3 scale0, scale1;
@@ -660,9 +669,27 @@ int main(void)
 	glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kLookAt, kUp);
 	glm::mat4 viewProjection = projectionMatrix * viewMatrix;
 
+	// Animation clock: only advances while W is held, so releasing W freezes the pose.
+	// Start at the first jog keyframe (not t = 0, which is before it) instead of the T-pose.
+	float animTime = 0.0f;
+	if (!bot.animationObjects.empty() && !bot.animationObjects[0].samplers.empty()) {
+		animTime = bot.animationObjects[0].samplers[0].input.front();
+	}
+	bot.update(animTime);
+	double lastTime = glfwGetTime();
+
 	while (!glfwWindowShouldClose(window))
 	{
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+		double now = glfwGetTime();
+		float deltaTime = float(now - lastTime);
+		lastTime = now;
+
+		if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
+			animTime += deltaTime;
+			bot.update(animTime);
+		}
 
 		bot.render(viewProjection, kLightPosition, kLightIntensity);
 
