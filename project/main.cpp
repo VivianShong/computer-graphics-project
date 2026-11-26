@@ -36,10 +36,10 @@ static const char *botVertPath = "../project/shader/bot.vert";
 static const char *botFragPath = "../project/shader/bot.frag";
 
 
-// Bot mesh is modelled centred at about (-280, -15, 0) (glTF POSITION min/max), so aim straight at it
-static const glm::vec3 botCentre(-280.0f, -15.0f, 0.0f);
-static const glm::vec3 kEyeCenter(-280.0f, -15.0f, 400.0f);
-static const glm::vec3 kLookAt(-280.0f, -15.0f, 0.0f);
+// Skinned bot is centred at about (0, 32, 0)
+static const glm::vec3 botCentre(0.0f, 32.0f, 0.0f);
+static const glm::vec3 kEyeCenter(0.0f, 45.0f, 160.0f);
+static const glm::vec3 kLookAt(0.0f, 45.0f, 0.0f);
 static const glm::vec3 kUp(0.0f, 1.0f, 0.0f);
 static const float kFoV = 45.0f;
 static const float kZNear = 10.0f;
