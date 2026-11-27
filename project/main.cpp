@@ -49,6 +49,13 @@ static const float kZFar = 1500.0f;
 static const glm::vec3 kLightIntensity(5e6f, 5e6f, 5e6f);
 static const glm::vec3 kLightPosition(0.0f, 500.0f, 800.0f);
 
+// Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
+static const float normalRunSpeed = 1.5f;
+static const float sprintRunSpeed = 3.0f;
+static const double doubleTapWindow = 0.3;   // seconds between the two W presses
+static float runSpeed = normalRunSpeed;
+static double lastWPressTime = -1.0;
+
 struct Character {
 	// Shader variable IDs
 	GLuint mvpMatrixID;
@@ -605,6 +612,18 @@ struct Character {
 
 static void key_callback(GLFWwindow *window, int key, int scancode, int action, int mode)
 {
+	if (key == GLFW_KEY_W && action == GLFW_PRESS)
+	{
+		// Second press soon after the first one = double-tap, so sprint
+		double now = glfwGetTime();
+		bool isDoubleTap = (lastWPressTime >= 0.0) && (now - lastWPressTime < doubleTapWindow);
+		runSpeed = isDoubleTap ? sprintRunSpeed : normalRunSpeed;
+		lastWPressTime = now;
+	}
+
+	if (key == GLFW_KEY_W && action == GLFW_RELEASE)
+		runSpeed = normalRunSpeed;
+
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
 }
@@ -687,7 +706,7 @@ int main(void)
 		lastTime = now;
 
 		if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
-			animTime += deltaTime;
+			animTime += deltaTime * runSpeed;
 			bot.update(animTime);
 		}
 
