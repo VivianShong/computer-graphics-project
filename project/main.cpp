@@ -57,9 +57,9 @@ static const double doubleTapWindow = 0.3;   // seconds between the two W presse
 static float runSpeed = normalRunSpeed;
 static double lastWPressTime = -1.0;
 
-// While W is not held the bot stands in the T-pose with arms down. Each jog starts
-// from 1.36 s: the clip's first keyframe leans ~34°, at 1.36 s the body is upright
+// Jog start time with an upright body
 static const float kStartPoseTime = 1.36f;
+static const float kPoseBlendSeconds = 0.4f;
 
 // View angle: the camera stays at kEyeCenter and arrow keys turn where it looks.
 // Yaw 0, pitch 0 = looking horizontally along -z, towards the character.
@@ -392,11 +392,11 @@ struct Character {
 		return -1;
 	}
 
-	// Rotates the upper arm about its shoulder joint so it points down (model space)
+	// Swings the upper arm down at the shoulder
 	void lowerArm(const std::string &armName, const std::string &foreArmName,
 		const std::vector<glm::mat4> &global, std::vector<glm::mat4> &local) const
 	{
-		const float gapDegrees = 8.0f;   // keeps the hands off the thighs
+		const float gapDegrees = 8.0f;
 		int arm = findNodeIndex(armName), foreArm = findNodeIndex(foreArmName);
 		if (arm < 0 || foreArm < 0) {
 			return;
@@ -414,26 +414,54 @@ struct Character {
 		glm::mat4 swing = glm::translate(glm::mat4(1.0f), shoulder) *
 			glm::mat4_cast(glm::angleAxis(angle, glm::normalize(axis))) *
 			glm::translate(glm::mat4(1.0f), -shoulder);
-		// Same swing expressed in the arm's own frame, applied after its rest transform
 		local[arm] = local[arm] * glm::inverse(global[arm]) * swing * global[arm];
 	}
 
-	// Standing pose shown while W is not held: the model's T-pose with both arms down
-	void updateStandingPose() {
-		int rootIndex = findRootIndex(model);
-		if (rootIndex < 0 || skinObjects.empty()) {
-			return;
-		}
+	// T-pose with arms down
+	std::vector<glm::mat4> standingNodeTransforms() {
 		std::vector<glm::mat4> local(model.nodes.size(), glm::mat4(1.0f));
+		int rootIndex = findRootIndex(model);
+		if (rootIndex < 0) {
+			return local;
+		}
 		std::vector<glm::mat4> global(model.nodes.size(), glm::mat4(1.0f));
 		computeLocalNodeTransform(model, rootIndex, local);
 		computeGlobalNodeTransform(model, local, rootIndex, glm::mat4(1.0f), global);
 		lowerArm("LeftArm", "LeftForeArm", global, local);
 		lowerArm("RightArm", "RightForeArm", global, local);
-		updateSkinning(local);
+		return local;
 	}
 
-	// Height of the lowest foot joint in the current pose (before modelMatrix)
+	void updateStandingPose() {
+		updateSkinning(standingNodeTransforms());
+	}
+
+	static glm::mat4 blendTransform(const glm::mat4 &a, const glm::mat4 &b, float t) {
+		glm::vec3 scaleA(glm::length(glm::vec3(a[0])), glm::length(glm::vec3(a[1])), glm::length(glm::vec3(a[2])));
+		glm::vec3 scaleB(glm::length(glm::vec3(b[0])), glm::length(glm::vec3(b[1])), glm::length(glm::vec3(b[2])));
+		glm::quat rotationA = glm::quat_cast(glm::mat3(glm::vec3(a[0]) / scaleA.x, glm::vec3(a[1]) / scaleA.y, glm::vec3(a[2]) / scaleA.z));
+		glm::quat rotationB = glm::quat_cast(glm::mat3(glm::vec3(b[0]) / scaleB.x, glm::vec3(b[1]) / scaleB.y, glm::vec3(b[2]) / scaleB.z));
+		glm::vec3 translation = glm::mix(glm::vec3(a[3]), glm::vec3(b[3]), t);
+		return glm::translate(glm::mat4(1.0f), translation) *
+			glm::mat4_cast(glm::slerp(rotationA, rotationB, t)) *
+			glm::scale(glm::mat4(1.0f), glm::mix(scaleA, scaleB, t));
+	}
+
+	// 0 = jog, 1 = standing
+	void updateBlended(float time, float standingWeight) {
+		if (model.animations.empty() || animationObjects.empty()) {
+			return;
+		}
+		std::vector<glm::mat4> jog(model.nodes.size(), glm::mat4(1.0f));
+		updateAnimation(model, model.animations[0], animationObjects[0], time, jog);
+		std::vector<glm::mat4> standing = standingNodeTransforms();
+		std::vector<glm::mat4> blended(model.nodes.size());
+		for (size_t i = 0; i < blended.size(); ++i) {
+			blended[i] = blendTransform(jog[i], standing[i], standingWeight);
+		}
+		updateSkinning(blended);
+	}
+
 	float lowestFootHeight() const {
 		const tinygltf::Skin &skin = model.skins[0];
 		float lowest = 1e30f;
@@ -770,8 +798,7 @@ int main(void)
 	botModel = glm::translate(botModel, -botCentre);
 	bot.modelMatrix = botModel;
 
-	// The T-pose's hips sit lower than in the jog clip, so lift the standing pose until its
-	// feet are level with the lowest foot of the jog (sampled over its first 2 seconds)
+	// Lift the standing pose so its feet match the jog's
 	float jogFootHeight = 1e30f;
 	for (int i = 0; i < 40; ++i) {
 		bot.update(kStartPoseTime + i * 0.05f);
@@ -780,15 +807,14 @@ int main(void)
 	bot.updateStandingPose();
 	float standingLift = jogFootHeight - bot.lowestFootHeight();
 	const glm::mat4 runningModel = botModel;
-	const glm::mat4 standingModel = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift, 0.0f)) * botModel;
-	bot.modelMatrix = standingModel;
+	bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift, 0.0f)) * runningModel;
 
 	glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV),
 		(float)kWindowWidth / kWindowHeight, kZNear, kZFar);
 
-	// Animation clock: only advances while W is held
+	// Animation clock: only advances while W is held, so releasing W freezes the pose.
 	float animTime = kStartPoseTime;
-	bool wasRunning = false;
+	float standingWeight = 1.0f;
 	double lastTime = glfwGetTime();
 
 	while (!glfwWindowShouldClose(window))
@@ -799,19 +825,24 @@ int main(void)
 		float deltaTime = float(now - lastTime);
 		lastTime = now;
 
-		// W held: jog. W released: back to the standing pose, next jog restarts upright
 		bool isRunning = glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS;
+		float weightStep = deltaTime / kPoseBlendSeconds;
+		float previousWeight = standingWeight;
 		if (isRunning) {
-			bot.modelMatrix = runningModel;
 			animTime += deltaTime * runSpeed;
-			bot.update(animTime);
+			standingWeight = glm::max(standingWeight - weightStep, 0.0f);
 		} 
-		else if (wasRunning) {
-			animTime = kStartPoseTime;
-			bot.modelMatrix = standingModel;
-			bot.updateStandingPose();
+		else {
+			standingWeight = glm::min(standingWeight + weightStep, 1.0f);
+			if (standingWeight == 1.0f) {
+				animTime = kStartPoseTime;
+			}
 		}
-		wasRunning = isRunning;
+		if (isRunning || standingWeight != previousWeight) {
+			float smoothWeight = glm::smoothstep(0.0f, 1.0f, standingWeight);
+			bot.updateBlended(animTime, smoothWeight);
+			bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift * smoothWeight, 0.0f)) * runningModel;
+		}
 
 		// View direction from yaw/pitch (0, 0 = horizontal along -z); camera position stays fixed
 		float yaw = glm::radians(cameraYaw);
