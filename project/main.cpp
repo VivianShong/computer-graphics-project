@@ -38,8 +38,9 @@ static const char *botFragPath = "../project/shader/bot.frag";
 
 // Skinned bot is centred at about (0, 32, 0)
 static const glm::vec3 botCentre(0.0f, 32.0f, 0.0f);
-static const glm::vec3 kEyeCenter(0.0f, 45.0f, 160.0f);
-static const glm::vec3 kLookAt(0.0f, 45.0f, 0.0f);
+// Fixed camera position: raised and pulled back so a horizontal view shows the
+// character in the lower half of the screen
+static const glm::vec3 kEyeCenter(0.0f, 80.0f, 250.0f);
 static const glm::vec3 kUp(0.0f, 1.0f, 0.0f);
 static const float kFoV = 45.0f;
 static const float kZNear = 10.0f;
@@ -55,6 +56,13 @@ static const float sprintRunSpeed = 3.0f;
 static const double doubleTapWindow = 0.3;   // seconds between the two W presses
 static float runSpeed = normalRunSpeed;
 static double lastWPressTime = -1.0;
+
+// View angle: the camera stays at kEyeCenter and arrow keys turn where it looks.
+// Yaw 0, pitch 0 = looking horizontally along -z, towards the character.
+static const float cameraStepDegrees = 1.0f;
+static const float maxCameraPitch = 80.0f;   // stop before looking straight down/up
+static float cameraYaw = 0.0f;               // Left/Right
+static float cameraPitch = 0.0f;             // Up/Down
 
 struct Character {
 	// Shader variable IDs
@@ -624,6 +632,18 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	if (key == GLFW_KEY_W && action == GLFW_RELEASE)
 		runSpeed = normalRunSpeed;
 
+	if (action == GLFW_PRESS || action == GLFW_REPEAT)
+	{
+		if (key == GLFW_KEY_LEFT)
+			cameraYaw -= cameraStepDegrees;
+		if (key == GLFW_KEY_RIGHT)
+			cameraYaw += cameraStepDegrees;
+		if (key == GLFW_KEY_UP)
+			cameraPitch = glm::min(cameraPitch + cameraStepDegrees, maxCameraPitch);
+		if (key == GLFW_KEY_DOWN)
+			cameraPitch = glm::max(cameraPitch - cameraStepDegrees, -maxCameraPitch);
+	}
+
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
 }
@@ -685,8 +705,6 @@ int main(void)
 
 	glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV),
 		(float)kWindowWidth / kWindowHeight, kZNear, kZFar);
-	glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kLookAt, kUp);
-	glm::mat4 viewProjection = projectionMatrix * viewMatrix;
 
 	// Animation clock: only advances while W is held, so releasing W freezes the pose.
 	// Start at the first jog keyframe (not t = 0, which is before it) instead of the T-pose.
@@ -709,6 +727,15 @@ int main(void)
 			animTime += deltaTime * runSpeed;
 			bot.update(animTime);
 		}
+
+		// View direction from yaw/pitch (0, 0 = horizontal along -z); camera position stays fixed
+		float yaw = glm::radians(cameraYaw);
+		float pitch = glm::radians(cameraPitch);
+		glm::vec3 viewDirection(cos(pitch) * sin(yaw),
+			sin(pitch),
+			-cos(pitch) * cos(yaw));
+		glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
+		glm::mat4 viewProjection = projectionMatrix * viewMatrix;
 
 		bot.render(viewProjection, kLightPosition, kLightIntensity);
 
