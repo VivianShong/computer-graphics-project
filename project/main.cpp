@@ -51,11 +51,15 @@ static const glm::vec3 kLightIntensity(5e6f, 5e6f, 5e6f);
 static const glm::vec3 kLightPosition(0.0f, 500.0f, 800.0f);
 
 // Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
-static const float normalRunSpeed = 1.5f;
-static const float sprintRunSpeed = 3.0f;
+static const float normalRunSpeed = 2.5f;
+static const float sprintRunSpeed = 4.0f;
 static const double doubleTapWindow = 0.3;   // seconds between the two W presses
 static float runSpeed = normalRunSpeed;
 static double lastWPressTime = -1.0;
+
+// While W is not held the bot stands in the T-pose with arms down. Each jog starts
+// from 1.36 s: the clip's first keyframe leans ~34°, at 1.36 s the body is upright
+static const float kStartPoseTime = 1.36f;
 
 // View angle: the camera stays at kEyeCenter and arrow keys turn where it looks.
 // Yaw 0, pitch 0 = looking horizontally along -z, towards the character.
@@ -377,6 +381,69 @@ struct Character {
 			skinObject.globalJointTransforms[j] = global[skin.joints[j]];
 			skinObject.jointMatrices[j] = global[skin.joints[j]] * skinObject.inverseBindMatrices[j];
 		}
+	}
+
+	int findNodeIndex(const std::string &name) const {
+		for (size_t i = 0; i < model.nodes.size(); ++i) {
+			if (model.nodes[i].name == name) {
+				return static_cast<int>(i);
+			}
+		}
+		return -1;
+	}
+
+	// Rotates the upper arm about its shoulder joint so it points down (model space)
+	void lowerArm(const std::string &armName, const std::string &foreArmName,
+		const std::vector<glm::mat4> &global, std::vector<glm::mat4> &local) const
+	{
+		const float gapDegrees = 8.0f;   // keeps the hands off the thighs
+		int arm = findNodeIndex(armName), foreArm = findNodeIndex(foreArmName);
+		if (arm < 0 || foreArm < 0) {
+			return;
+		}
+		glm::vec3 shoulder(global[arm][3]);
+		glm::vec3 current = glm::normalize(glm::vec3(global[foreArm][3]) - shoulder);
+		float side = current.x >= 0.0f ? 1.0f : -1.0f;
+		float gap = glm::radians(gapDegrees);
+		glm::vec3 target(side * sin(gap), -cos(gap), 0.0f);
+		glm::vec3 axis = glm::cross(current, target);
+		if (glm::length(axis) < 1e-6f) {
+			return;
+		}
+		float angle = acos(glm::clamp(glm::dot(current, target), -1.0f, 1.0f));
+		glm::mat4 swing = glm::translate(glm::mat4(1.0f), shoulder) *
+			glm::mat4_cast(glm::angleAxis(angle, glm::normalize(axis))) *
+			glm::translate(glm::mat4(1.0f), -shoulder);
+		// Same swing expressed in the arm's own frame, applied after its rest transform
+		local[arm] = local[arm] * glm::inverse(global[arm]) * swing * global[arm];
+	}
+
+	// Standing pose shown while W is not held: the model's T-pose with both arms down
+	void updateStandingPose() {
+		int rootIndex = findRootIndex(model);
+		if (rootIndex < 0 || skinObjects.empty()) {
+			return;
+		}
+		std::vector<glm::mat4> local(model.nodes.size(), glm::mat4(1.0f));
+		std::vector<glm::mat4> global(model.nodes.size(), glm::mat4(1.0f));
+		computeLocalNodeTransform(model, rootIndex, local);
+		computeGlobalNodeTransform(model, local, rootIndex, glm::mat4(1.0f), global);
+		lowerArm("LeftArm", "LeftForeArm", global, local);
+		lowerArm("RightArm", "RightForeArm", global, local);
+		updateSkinning(local);
+	}
+
+	// Height of the lowest foot joint in the current pose (before modelMatrix)
+	float lowestFootHeight() const {
+		const tinygltf::Skin &skin = model.skins[0];
+		float lowest = 1e30f;
+		for (size_t j = 0; j < skin.joints.size(); ++j) {
+			const std::string &name = model.nodes[skin.joints[j]].name;
+			if (name.find("Foot") != std::string::npos || name.find("ToeBase") != std::string::npos) {
+				lowest = glm::min(lowest, skinObjects[0].globalJointTransforms[j][3].y);
+			}
+		}
+		return lowest;
 	}
 
 	void update(float time) {
@@ -703,16 +770,25 @@ int main(void)
 	botModel = glm::translate(botModel, -botCentre);
 	bot.modelMatrix = botModel;
 
+	// The T-pose's hips sit lower than in the jog clip, so lift the standing pose until its
+	// feet are level with the lowest foot of the jog (sampled over its first 2 seconds)
+	float jogFootHeight = 1e30f;
+	for (int i = 0; i < 40; ++i) {
+		bot.update(kStartPoseTime + i * 0.05f);
+		jogFootHeight = glm::min(jogFootHeight, bot.lowestFootHeight());
+	}
+	bot.updateStandingPose();
+	float standingLift = jogFootHeight - bot.lowestFootHeight();
+	const glm::mat4 runningModel = botModel;
+	const glm::mat4 standingModel = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift, 0.0f)) * botModel;
+	bot.modelMatrix = standingModel;
+
 	glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV),
 		(float)kWindowWidth / kWindowHeight, kZNear, kZFar);
 
-	// Animation clock: only advances while W is held, so releasing W freezes the pose.
-	// Start at the first jog keyframe (not t = 0, which is before it) instead of the T-pose.
-	float animTime = 0.0f;
-	if (!bot.animationObjects.empty() && !bot.animationObjects[0].samplers.empty()) {
-		animTime = bot.animationObjects[0].samplers[0].input.front();
-	}
-	bot.update(animTime);
+	// Animation clock: only advances while W is held
+	float animTime = kStartPoseTime;
+	bool wasRunning = false;
 	double lastTime = glfwGetTime();
 
 	while (!glfwWindowShouldClose(window))
@@ -723,10 +799,19 @@ int main(void)
 		float deltaTime = float(now - lastTime);
 		lastTime = now;
 
-		if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
+		// W held: jog. W released: back to the standing pose, next jog restarts upright
+		bool isRunning = glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS;
+		if (isRunning) {
+			bot.modelMatrix = runningModel;
 			animTime += deltaTime * runSpeed;
 			bot.update(animTime);
+		} 
+		else if (wasRunning) {
+			animTime = kStartPoseTime;
+			bot.modelMatrix = standingModel;
+			bot.updateStandingPose();
 		}
+		wasRunning = isRunning;
 
 		// View direction from yaw/pitch (0, 0 = horizontal along -z); camera position stays fixed
 		float yaw = glm::radians(cameraYaw);
