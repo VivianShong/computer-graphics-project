@@ -12,6 +12,7 @@ out vec3 worldPosition;
 out vec3 worldNormal;
 
 uniform mat4 MVP;
+uniform mat4 modelMatrix;
 uniform mat4 jointMatrices[25];
 
 void main() {
@@ -26,6 +27,7 @@ void main() {
     gl_Position =  MVP * skinMatrix * vec4(vertexPosition, 1.0);
 
     // World-space geometry 
-    worldPosition = vertexPosition;
-    worldNormal = vertexNormal;
+    mat4 worldMatrix = modelMatrix * skinMatrix;
+    worldPosition = vec3(worldMatrix * vec4(vertexPosition, 1.0));
+    worldNormal = normalize(transpose(inverse(mat3(worldMatrix))) * vertexNormal);
 }
