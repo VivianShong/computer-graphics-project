@@ -35,6 +35,220 @@ static const char *botModelPath = "../project/model/bot/bot.gltf";
 static const char *botVertPath = "../project/shader/bot.vert";
 static const char *botFragPath = "../project/shader/bot.frag";
 
+static GLuint LoadTextureTileBox(const char *texture_file_path) {
+    int w, h, channels;
+    uint8_t* img = stbi_load(texture_file_path, &w, &h, &channels, 3);
+    GLuint texture;
+    glGenTextures(1, &texture);  
+    glBindTexture(GL_TEXTURE_2D, texture);  
+
+    // To tile textures on a box, we set wrapping to repeat
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);	
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    if (img) {
+		GLint unpackAlignment;
+		glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlignment);
+		// Tightly packed RGB rows may be unaligned; prevent OpenGL from overreading them.
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, img);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment);
+        glGenerateMipmap(GL_TEXTURE_2D);
+    } else {
+        std::cout << "Failed to load texture " << texture_file_path << std::endl;
+    }
+    stbi_image_free(img);
+
+    return texture;
+}
+
+struct Skybox {
+	GLuint vertexArrayID = 0;
+	GLuint vertexBufferID = 0;
+	GLuint colorBufferID = 0;
+	GLuint uvBufferID = 0;
+	GLuint indexBufferID = 0;
+	GLuint textureID = 0;
+	GLuint programID = 0;
+	GLint mvpMatrixID = -1;
+	GLint textureSamplerID = -1;
+
+	GLfloat vertex_buffer_data[72] = {	// Vertex definition for a canonical box
+		// Front face
+		-1.0f, -1.0f, 1.0f, 
+		1.0f, -1.0f, 1.0f, 
+		1.0f, 1.0f, 1.0f, 
+		-1.0f, 1.0f, 1.0f, 
+		
+		// Back face 
+		1.0f, -1.0f, -1.0f, 
+		-1.0f, -1.0f, -1.0f, 
+		-1.0f, 1.0f, -1.0f, 
+		1.0f, 1.0f, -1.0f,
+		
+		// Left face
+		-1.0f, -1.0f, -1.0f, 
+		-1.0f, -1.0f, 1.0f, 
+		-1.0f, 1.0f, 1.0f, 
+		-1.0f, 1.0f, -1.0f, 
+
+		// Right face 
+		1.0f, -1.0f, 1.0f, 
+		1.0f, -1.0f, -1.0f, 
+		1.0f, 1.0f, -1.0f, 
+		1.0f, 1.0f, 1.0f,
+
+		// Top face
+		-1.0f, 1.0f, 1.0f, 
+		1.0f, 1.0f, 1.0f, 
+		1.0f, 1.0f, -1.0f, 
+		-1.0f, 1.0f, -1.0f, 
+
+		// Bottom face
+		-1.0f, -1.0f, -1.0f, 
+		1.0f, -1.0f, -1.0f, 
+		1.0f, -1.0f, 1.0f, 
+		-1.0f, -1.0f, 1.0f, 
+	};
+	GLfloat color_buffer_data[72] = {};
+	GLfloat uv_buffer_data[48] = {};
+	GLuint index_buffer_data[36] = {		// 12 triangle faces of a box
+		0, 1, 2, 	
+		0, 2, 3, 
+		
+		4, 5, 6, 
+		4, 6, 7, 
+
+		8, 9, 10, 
+		8, 10, 11, 
+
+		12, 13, 14, 
+		12, 14, 15, 
+
+		16, 17, 18, 
+		16, 18, 19, 
+
+		20, 21, 22, 
+		20, 22, 23, 
+	};
+	void initialize() {
+		textureID = LoadTextureTileBox("../Cubemap_Sky_12-512x512.png");
+		glBindTexture(GL_TEXTURE_2D, textureID);
+
+		GLint textureWidth = 0;
+		GLint textureHeight = 0;
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &textureWidth);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &textureHeight);
+		if (textureWidth == 0 || textureHeight == 0) {
+			return;
+		}
+
+		const GLfloat faceUV[] = { 
+			1.0f, 1.0f, 
+			0.0f, 1.0f, 
+			0.0f, 0.0f, 
+			1.0f, 0.0f 
+		};
+		
+		const GLfloat faceTiles[] = {
+			1.0f, 1.0f,  // Front (+Z)
+			3.0f, 1.0f,  // Back (-Z)
+
+			2.0f, 1.0f,  // Left (-X)
+			0.0f, 1.0f,  // Right (+X)
+			
+			1.0f, 0.0f,  // Top (+Y)
+			1.0f, 2.0f   // Bottom (-Y)
+		};
+		const GLfloat insetU = 0.5f / textureWidth;
+		const GLfloat insetV = 0.5f / textureHeight;
+		for (int face = 0; face < 6; ++face) {
+			int x_box = faceTiles[2 * face];
+			int y_box = faceTiles[2 * face + 1];
+			int uvBase = face * 8;
+			for (int vertex = 0; vertex < 4; ++vertex) {
+				int x_vertex = faceUV[2 * vertex];
+				int y_vertex = faceUV[2 * vertex + 1];
+				uv_buffer_data[uvBase + 2 * vertex] = (x_box + x_vertex)/4.0 + (x_vertex==1? -insetU : insetU);
+				uv_buffer_data[uvBase + 2 * vertex + 1] = (y_box + y_vertex)/3.0 + (y_vertex==1? -insetV : insetV);
+			}
+		}
+		for (int i = 0; i < 72; ++i)
+			color_buffer_data[i] = 1.0f;
+
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_buffer_data), vertex_buffer_data, GL_STATIC_DRAW);
+		glGenBuffers(1, &colorBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(color_buffer_data), color_buffer_data, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+		glGenBuffers(1, &uvBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(uv_buffer_data), uv_buffer_data, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(2);
+		glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+		glGenBuffers(1, &indexBufferID);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(index_buffer_data), index_buffer_data, GL_STATIC_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+		glBindVertexArray(0);
+
+		programID = LoadShadersFromFile("../project/shader/box.vert", "../project/shader/box.frag");
+		if (programID == 0) {
+			std::cerr << "Failed to load skybox shaders." << std::endl;
+			return;
+		}
+
+		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+	}
+
+	void render(const glm::mat4 &projection, const glm::mat4 &view) {
+		if (programID == 0 || textureID == 0) {
+			return;
+		}
+
+		glDepthFunc(GL_LEQUAL);
+		glDepthMask(GL_FALSE);
+		glDisable(GL_CULL_FACE);
+
+		glUseProgram(programID);
+		glm::mat4 viewRotation = glm::mat4(glm::mat3(view));
+		glm::mat4 mvp = projection * viewRotation;
+		for (int column = 0; column < 4; ++column)
+			mvp[column][2] = mvp[column][3];
+		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glUniform1i(textureSamplerID, 0);
+		glBindVertexArray(vertexArrayID);
+		glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
+		glBindVertexArray(0);
+
+		glEnable(GL_CULL_FACE);
+		glDepthMask(GL_TRUE);
+		glDepthFunc(GL_LESS);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteBuffers(1, &colorBufferID);
+		glDeleteBuffers(1, &uvBufferID);
+		glDeleteBuffers(1, &indexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteTextures(1, &textureID);
+		glDeleteProgram(programID);
+	}
+};
+
 
 // Skinned bot is centred at about (0, 32, 0)
 static const glm::vec3 botCentre(0.0f, 32.0f, 0.0f);
@@ -788,6 +1002,9 @@ int main(void)
 	glEnable(GL_DEPTH_TEST);
 	glEnable(GL_CULL_FACE);
 
+	Skybox skybox;
+	skybox.initialize();
+
 	Character bot;
 	bot.initialize();
 
@@ -853,6 +1070,7 @@ int main(void)
 		glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
 		glm::mat4 viewProjection = projectionMatrix * viewMatrix;
 
+		skybox.render(projectionMatrix, viewMatrix);
 		bot.render(viewProjection, kLightPosition, kLightIntensity);
 
 		glfwSwapBuffers(window);
@@ -860,6 +1078,7 @@ int main(void)
 	}
 
 	bot.cleanup();
+	skybox.cleanup();
 	glfwTerminate();
 	return 0;
 }
