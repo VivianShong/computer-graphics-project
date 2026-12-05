@@ -1,6 +1,7 @@
-// Minimal CPU path tracer, all in one file (in the spirit of smallpt). It renders the whole
-// picture, lit by one hardcoded point light: at every bounce a shadow ray checks whether the
-// light is visible. The sky is only a background. Samples accumulate until reset() is called.
+// Minimal CPU path tracer, all in one file (in the spirit of smallpt). It renders the ground and
+// the mushrooms, lit by one point light (inside the character's cap)
+// OpenGL draws the sky and the character, blended with this image using its coverage and depth. 
+// Samples accumulate until reset() is called.
 // Only main.cpp includes this file, after tiny_gltf.h (which provides stb_image).
 #ifndef PROJECT_PATH_TRACER_H
 #define PROJECT_PATH_TRACER_H
@@ -232,7 +233,7 @@ static glm::vec3 cosineSample(const glm::vec3 &n, unsigned int &rng) {
 	return glm::normalize(u * (std::cos(r1) * r2s) + v * (std::sin(r1) * r2s) + n * std::sqrt(1.0f - r2));
 }
 
-// ---------------------------------------------------------------- images and sky
+// ---------------------------------------------------------------- images
 
 // An 8-bit sRGB image kept on the CPU
 struct CpuImage {
@@ -262,12 +263,6 @@ struct CpuImage {
 	}
 };
 
-// One face of the sky cube: a corner, its two edges, and the matching texture coordinates
-struct SkyFace {
-	glm::vec3 corner, edgeU, edgeV;
-	glm::vec2 uvCorner, uvEdgeU, uvEdgeV;
-};
-
 struct TraceCamera {
 	glm::vec3 position, forward, up;
 	float fovYDegrees, aspect;
@@ -277,8 +272,7 @@ struct TraceCamera {
 
 class PathTracer {
 public:
-	void setStaticScene(std::vector<RtTriangle> triangles) { staticBvh_.build(std::move(triangles)); reset(); }
-	void setCharacter(std::vector<RtTriangle> triangles) { characterBvh_.build(std::move(triangles)); }
+	void setStaticScene(std::vector<RtTriangle> triangles) { bvh_.build(std::move(triangles)); reset(); }
 	void setTextures(std::vector<CpuImage> textures) { textures_ = std::move(textures); }
 	// The light only reaches `range`: surfaces further away get no shadow ray and no bounce
 	void setLight(glm::vec3 position, glm::vec3 intensity, float range) {
@@ -286,15 +280,11 @@ public:
 		lightIntensity_ = intensity;
 		lightRange_ = range;
 	}
-	void setSky(CpuImage image, std::vector<SkyFace> faces, glm::vec3 shift) {
-		sky_ = std::move(image);
-		skyFaces_ = std::move(faces);
-		skyShift_ = shift;
-	}
 
 	// Start accumulating again (after the camera or the character changed)
 	void reset() {
-		std::fill(sum_.begin(), sum_.end(), glm::vec3(0.0f));
+		std::fill(sum_.begin(), sum_.end(), glm::vec4(0.0f));
+		std::fill(depthSum_.begin(), depthSum_.end(), 0.0f);
 		samples_ = 0;
 	}
 
@@ -307,45 +297,29 @@ public:
 		}
 		for (std::thread &worker : workers) worker.join();
 		++samples_;
-		for (size_t i = 0; i < sum_.size(); ++i) image_[i] = sum_[i] / float(samples_);
+		for (size_t i = 0; i < sum_.size(); ++i) {
+			float traced = sum_[i].a;   // samples that hit the ground or a mushroom
+			image_[i] = traced > 0.0f ? glm::vec4(glm::vec3(sum_[i]) / traced, traced / samples_) : glm::vec4(0.0f);
+			depth_[i] = traced > 0.0f ? depthSum_[i] / traced : 0.0f;
+		}
 	}
 
 	// Average of the samples so far, kTraceWidth x kTraceHeight, bottom row first
-	const std::vector<glm::vec3> &image() const { return image_; }
+	// rgb = light, a = fraction of the pixel covered by traced surfaces (the rest shows the sky)
+	const std::vector<glm::vec4> &image() const { return image_; }
+	// Distance of the traced surfaces along the view direction, for depth testing in OpenGL
+	const std::vector<float> &depth() const { return depth_; }
 
 private:
 	struct Surface {
 		glm::vec3 position, normal, faceNormal, albedo;
-		bool onCharacter;   // rays leaving the character ignore it (see traceClosest)
 	};
 
-	// The character's see-through texels (alpha < 0.5) are skipped, as the shader's discard did
-	bool transparentAt(const RtTriangle &tri, const TriangleHit &hit) const {
-		if (tri.texture < 0 || textures_[tri.texture].channels != 4) return false;
-		glm::vec2 uv = tri.t0 * (1.0f - hit.u - hit.v) + tri.t1 * hit.u + tri.t2 * hit.v;
-		return textures_[tri.texture].sample(uv).a < 0.5f;
-	}
-
-	// includeCharacter is false for rays leaving the character: its outline is an inward-facing
-	// shell around the body, which would otherwise block every ray from the inside
-	bool traceClosest(const Ray &ray, bool includeCharacter, Surface &surface) const {
+	bool traceClosest(const Ray &ray, Surface &surface) const {
 		TriangleHit best;
 		best.t = 1e30f;
-		const Bvh *bestBvh = staticBvh_.intersect(ray, kRayMin, best) ? &staticBvh_ : nullptr;
-		float tMin = kRayMin;
-		for (int tries = 0; includeCharacter && tries < 8; ++tries) {
-			TriangleHit hit;
-			hit.t = best.t;
-			if (!characterBvh_.intersect(ray, tMin, hit)) break;
-			if (!transparentAt(characterBvh_.triangle(hit.triangle), hit)) {
-				best = hit;
-				bestBvh = &characterBvh_;
-				break;
-			}
-			tMin = hit.t + 1e-3f;
-		}
-		if (!bestBvh) return false;
-		const RtTriangle &tri = bestBvh->triangle(best.triangle);
+		if (!bvh_.intersect(ray, kRayMin, best)) return false;
+		const RtTriangle &tri = bvh_.triangle(best.triangle);
 		float w = 1.0f - best.u - best.v;
 		surface.position = ray.origin + ray.direction * best.t;
 		surface.faceNormal = glm::normalize(glm::cross(tri.p1 - tri.p0, tri.p2 - tri.p0));
@@ -355,22 +329,7 @@ private:
 		if (!(glm::dot(surface.normal, surface.faceNormal) > 0.0f)) surface.normal = surface.faceNormal;
 		glm::vec2 uv = tri.t0 * w + tri.t1 * best.u + tri.t2 * best.v;
 		surface.albedo = tri.texture >= 0 ? glm::vec3(textures_[tri.texture].sample(uv)) : tri.color;
-		surface.onCharacter = bestBvh == &characterBvh_;
 		return true;
-	}
-
-	// Any hit closer than maxT (shadow rays), skipping the character's see-through texels
-	bool blocked(const Ray &ray, float maxT, bool includeCharacter) const {
-		if (staticBvh_.occluded(ray, kRayMin, maxT)) return true;
-		TriangleHit hit;
-		float tMin = kRayMin;
-		for (int tries = 0; includeCharacter && tries < 8; ++tries) {
-			hit.t = maxT;
-			if (!characterBvh_.intersect(ray, tMin, hit)) return false;
-			if (!transparentAt(characterBvh_.triangle(hit.triangle), hit)) return true;
-			tMin = hit.t + 1e-3f;
-		}
-		return false;
 	}
 
 	bool inLightRange(const glm::vec3 &position) const {
@@ -389,28 +348,8 @@ private:
 		float cosine = glm::dot(s.normal, wi);
 		if (cosine <= 0.0f) return glm::vec3(0.0f);
 		Ray shadow = {s.position + s.faceNormal * kSurfaceOffset, wi};
-		// The light is inside the character's cap, so the character never blocks it
-		if (blocked(shadow, distance, false)) return glm::vec3(0.0f);
+		if (bvh_.occluded(shadow, kRayMin, distance)) return glm::vec3(0.0f);
 		return s.albedo / kPi * lightIntensity_ * cosine / distance2 * (fade * fade);
-	}
-
-	// Background only (not a light). The sky cube is drawn shifted down by skyShift_
-	// (box.vert): find where the ray leaves it
-	glm::vec3 skyRadiance(const glm::vec3 &d) const {
-		float exit = 1e30f;
-		for (int axis = 0; axis < 3; ++axis) {
-			if (std::fabs(d[axis]) < 1e-6f) continue;
-			exit = std::min(exit, ((d[axis] > 0.0f ? 1.0f : -1.0f) - skyShift_[axis]) / d[axis]);
-		}
-		glm::vec3 p = d * exit + skyShift_;
-		for (const SkyFace &face : skyFaces_) {
-			glm::vec3 rel = p - face.corner;
-			if (std::fabs(glm::dot(rel, glm::normalize(glm::cross(face.edgeU, face.edgeV)))) > 1e-3f) continue;
-			float a = glm::dot(rel, face.edgeU) / glm::dot(face.edgeU, face.edgeU);
-			float b = glm::dot(rel, face.edgeV) / glm::dot(face.edgeV, face.edgeV);
-			return glm::vec3(sky_.sample(face.uvCorner + face.uvEdgeU * a + face.uvEdgeV * b));
-		}
-		return glm::vec3(0.0f);
 	}
 
 	// Light reaching surface s after bouncing off other surfaces: a random diffuse path of up to
@@ -419,8 +358,7 @@ private:
 		glm::vec3 radiance(0.0f), throughput = s.albedo;
 		for (int bounce = 1; bounce <= kMaxBounces; ++bounce) {
 			Ray ray = {s.position + s.faceNormal * kSurfaceOffset, cosineSample(s.normal, rng)};
-			bool fromCharacter = s.onCharacter;
-			if (!traceClosest(ray, !fromCharacter, s) || !inLightRange(s.position)) break;
+			if (!traceClosest(ray, s) || !inLightRange(s.position)) break;
 			radiance += clampBrightness(throughput * directLight(s), kBounceClamp);
 			throughput *= s.albedo;
 		}
@@ -429,9 +367,12 @@ private:
 
 	// Direct light at the first hit, plus bounced light averaged over several random paths,
 	// so surfaces lit mostly by bounced light are less noisy
-	glm::vec3 tracePath(Ray ray, unsigned int &rng) const {
+	// distance is set to how far away the surface is, or -1 where the sky is seen (OpenGL draws it)
+	glm::vec3 tracePath(Ray ray, unsigned int &rng, float &distance) const {
 		Surface s;
-		if (!traceClosest(ray, true, s)) return skyRadiance(ray.direction);   // background seen directly
+		distance = -1.0f;
+		if (!traceClosest(ray, s)) return glm::vec3(0.0f);
+		distance = glm::length(s.position - ray.origin);
 		if (!inLightRange(s.position)) return glm::vec3(0.0f);                // out of the light's reach
 		glm::vec3 bounced(0.0f);
 		for (int k = 0; k < kBounceSamples; ++k) {
@@ -451,21 +392,24 @@ private:
 				float px = ((x + random01(rng)) / kTraceWidth * 2.0f - 1.0f) * tanHalf * camera.aspect;
 				float py = ((y + random01(rng)) / kTraceHeight * 2.0f - 1.0f) * tanHalf;
 				Ray ray = {camera.position, glm::normalize(camera.forward + right * px + up * py)};
-				glm::vec3 c = tracePath(ray, rng);
-				if (std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b)) sum_[y * kTraceWidth + x] += c;
+				float distance;
+				glm::vec3 c = tracePath(ray, rng, distance);
+				if (distance < 0.0f || !(std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b))) continue;
+				sum_[y * kTraceWidth + x] += glm::vec4(c, 1.0f);
+				depthSum_[y * kTraceWidth + x] += distance * glm::dot(ray.direction, camera.forward);
 			}
 		}
 	}
 
-	Bvh staticBvh_, characterBvh_;
+	Bvh bvh_;
 	std::vector<CpuImage> textures_;
-	CpuImage sky_;
-	std::vector<SkyFace> skyFaces_;
-	glm::vec3 skyShift_ = glm::vec3(0.0f);
 	glm::vec3 lightPosition_ = glm::vec3(0.0f), lightIntensity_ = glm::vec3(0.0f);
 	float lightRange_ = 1e30f;
-	std::vector<glm::vec3> sum_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
-	std::vector<glm::vec3> image_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
+	// Per pixel: summed light (rgb) and number of traced samples (a); summed view depth
+	std::vector<glm::vec4> sum_ = std::vector<glm::vec4>(kTraceWidth * kTraceHeight, glm::vec4(0.0f));
+	std::vector<float> depthSum_ = std::vector<float>(kTraceWidth * kTraceHeight, 0.0f);
+	std::vector<glm::vec4> image_ = std::vector<glm::vec4>(kTraceWidth * kTraceHeight, glm::vec4(0.0f));
+	std::vector<float> depth_ = std::vector<float>(kTraceWidth * kTraceHeight, 0.0f);
 	int samples_ = 0;
 };
 

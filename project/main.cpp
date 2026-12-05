@@ -354,9 +354,8 @@ static const float kGroundHalfSize = 2000.0f;
 // Height of the character's soles
 static const float kGroundHeight = 31.0f;
 
-// Path tracer: lit by the light in the character's cap; the sky is only a background
+// Path tracer: ground colour
 static const glm::vec3 kGroundColor(0.0f, 0.2f, 0.9f);
-static const glm::vec3 kSkylineShift(0.0f, 0.5f, 0.0f);      // matches skylineShift in box.vert
 
 // View angle: the camera stays at kEyeCenter and arrow keys turn where it looks.
 // Yaw 0, pitch 0 = looking horizontally along -z, towards the character.
@@ -1370,80 +1369,6 @@ struct Character {
 		drawModel(primitiveObjects, model);
 	}
 
-	// Mesh data read once from the glTF, for skinning on the CPU (path tracer)
-	struct TraceMesh {
-		std::vector<glm::vec4> positions, normals, uvs, joints, weights;
-		std::vector<unsigned int> indices;
-	};
-	TraceMesh traceMesh;
-
-	// Element i of an accessor as a vec4 (float, unsigned byte, short or int components)
-	glm::vec4 readElement(const tinygltf::Accessor &accessor, size_t i) const {
-		const tinygltf::BufferView &view = model.bufferViews[accessor.bufferView];
-		const unsigned char *data = model.buffers[view.buffer].data.data() + view.byteOffset +
-			accessor.byteOffset + i * accessor.ByteStride(view);
-		glm::vec4 value(0.0f, 0.0f, 0.0f, 1.0f);
-		for (int c = 0; c < tinygltf::GetNumComponentsInType(accessor.type); ++c) {
-			switch (accessor.componentType) {
-			case TINYGLTF_COMPONENT_TYPE_FLOAT: value[c] = reinterpret_cast<const float *>(data)[c]; break;
-			case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE: value[c] = data[c] / (accessor.normalized ? 255.0f : 1.0f); break;
-			case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT: value[c] = reinterpret_cast<const uint16_t *>(data)[c] / (accessor.normalized ? 65535.0f : 1.0f); break;
-			default: value[c] = static_cast<float>(reinterpret_cast<const uint32_t *>(data)[c]); break;
-			}
-		}
-		return value;
-	}
-
-	void loadTraceMesh() {
-		for (const tinygltf::Primitive &primitive : model.meshes[0].primitives) {
-			unsigned int first = static_cast<unsigned int>(traceMesh.positions.size());
-			const tinygltf::Accessor &positions = model.accessors[primitive.attributes.at("POSITION")];
-			for (size_t v = 0; v < positions.count; ++v) {
-				traceMesh.positions.push_back(readElement(positions, v));
-				traceMesh.normals.push_back(readElement(model.accessors[primitive.attributes.at("NORMAL")], v));
-				traceMesh.uvs.push_back(readElement(model.accessors[primitive.attributes.at("TEXCOORD_0")], v));
-				traceMesh.joints.push_back(readElement(model.accessors[primitive.attributes.at("JOINTS_0")], v));
-				traceMesh.weights.push_back(readElement(model.accessors[primitive.attributes.at("WEIGHTS_0")], v));
-			}
-			const tinygltf::Accessor &indices = model.accessors[primitive.indices];
-			for (size_t i = 0; i < indices.count; ++i) {
-				traceMesh.indices.push_back(first + static_cast<unsigned int>(readElement(indices, i).x));
-			}
-		}
-	}
-
-	// The character in its current pose, as world-space triangles for the path tracer
-	// (same skinning as bot.vert)
-	std::vector<RtTriangle> tracedTriangles(int texture) {
-		if (traceMesh.positions.empty()) {
-			loadTraceMesh();
-		}
-		const std::vector<glm::mat4> &jointMatrices = skinObjects[0].jointMatrices;
-		size_t count = traceMesh.positions.size();
-		std::vector<glm::vec3> positions(count), normals(count);
-		for (size_t v = 0; v < count; ++v) {
-			glm::mat4 skin(0.0f);
-			for (int k = 0; k < 4; ++k) {
-				skin += traceMesh.weights[v][k] * jointMatrices[static_cast<int>(traceMesh.joints[v][k])];
-			}
-			glm::mat4 world = modelMatrix * skin;
-			positions[v] = glm::vec3(world * glm::vec4(glm::vec3(traceMesh.positions[v]), 1.0f));
-			normals[v] = glm::normalize(glm::transpose(glm::inverse(glm::mat3(world))) * glm::vec3(traceMesh.normals[v]));
-		}
-		std::vector<RtTriangle> triangles;
-		for (size_t i = 0; i + 2 < traceMesh.indices.size(); i += 3) {
-			unsigned int a = traceMesh.indices[i], b = traceMesh.indices[i + 1], c = traceMesh.indices[i + 2];
-			RtTriangle t;
-			t.p0 = positions[a]; t.p1 = positions[b]; t.p2 = positions[c];
-			t.n0 = normals[a]; t.n1 = normals[b]; t.n2 = normals[c];
-			t.t0 = glm::vec2(traceMesh.uvs[a]); t.t1 = glm::vec2(traceMesh.uvs[b]); t.t2 = glm::vec2(traceMesh.uvs[c]);
-			t.color = glm::vec3(0.8f);
-			t.texture = texture;
-			triangles.push_back(t);
-		}
-		return triangles;
-	}
-
 	// World position of a joint in the current pose
 	glm::vec3 jointWorldPosition(const std::string &name) const {
 		const tinygltf::Skin &skin = model.skins[0];
@@ -1499,32 +1424,6 @@ static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::v
 		t.texture = a.uv.x >= 0.0f ? texture : -1;
 		triangles.push_back(t);
 	}
-}
-
-// The six faces of the sky cube, read from the skybox's own vertices and texture coordinates
-static std::vector<SkyFace> skyFaces(const Skybox &skybox) {
-	std::vector<SkyFace> faces;
-	for (int f = 0; f < 6; ++f) {
-		glm::vec3 corner[4];
-		glm::vec2 uv[4];
-		for (int k = 0; k < 4; ++k) {
-			const GLfloat *p = &skybox.vertex_buffer_data[(f * 4 + k) * 3];
-			const GLfloat *t = &skybox.uv_buffer_data[(f * 4 + k) * 2];
-			corner[k] = glm::vec3(p[0], p[1], p[2]);
-			uv[k] = glm::vec2(t[0], t[1]);
-		}
-		faces.push_back({corner[0], corner[1] - corner[0], corner[3] - corner[0], uv[0], uv[1] - uv[0], uv[3] - uv[0]});
-	}
-	return faces;
-}
-
-static CpuImage imageFromGltf(const tinygltf::Image &image) {
-	CpuImage result;
-	result.width = image.width;
-	result.height = image.height;
-	result.channels = image.component;
-	result.pixels = image.image;
-	return result;
 }
 
 static void key_callback(GLFWwindow *window, int key, int scancode, int action, int mode)
@@ -1642,29 +1541,22 @@ int main(void)
 		glUniform1f(glGetUniformLocation(program, "lightRange"), kLightRange);
 	}
 
-	// The whole picture is path traced on the CPU; texture 0 = mushrooms, 1 = character
+	// The ground and mushrooms are path traced on the CPU (texture 0 = mushrooms); OpenGL draws
+	// the sky behind them and the character on top
 	PathTracer tracer;
-	std::vector<CpuImage> textures(2);
+	std::vector<CpuImage> textures(1);
 	textures[0].load(mushroomTexturePath);
-	if (!bot.model.images.empty()) {
-		textures[1] = imageFromGltf(bot.model.images[0]);
-	}
 	tracer.setTextures(textures);
-	CpuImage skyImage;
-	skyImage.load(skyTexturePath);
-	tracer.setSky(skyImage, skyFaces(skybox), kSkylineShift);
 	glm::vec3 capLight = bot.jointWorldPosition("Head") + kCapLightOffset;
 	tracer.setLight(capLight, kLightIntensity, kLightRange);
 	std::vector<RtTriangle> sceneTriangles = groundTriangles();
 	addMushroomTriangles(mushrooms, 0, sceneTriangles);
 	tracer.setStaticScene(sceneTriangles);
-	tracer.setCharacter(bot.tracedTriangles(1));
 
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
 	float tracedYaw = cameraYaw, tracedPitch = cameraPitch;
 	float tracedAspect = 0.0f;
-	bool wasPathTracing = usePathTracing;
 
 	// Animation clock: only advances while W is held, so releasing W freezes the pose.
 	float animTime = kStartPoseTime;
@@ -1700,17 +1592,7 @@ int main(void)
 			float smoothWeight = glm::smoothstep(0.0f, 1.0f, standingWeight);
 			bot.updateBlended(animTime, smoothWeight);
 			bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift * smoothWeight, 0.0f)) * runningModel;
-			if (usePathTracing) {
-				tracer.setCharacter(bot.tracedTriangles(1));
-				tracer.reset();
-			}
 		}
-		// Switched back to path tracing: the character may have moved in the meantime
-		if (usePathTracing && !wasPathTracing) {
-			tracer.setCharacter(bot.tracedTriangles(1));
-			tracer.reset();
-		}
-		wasPathTracing = usePathTracing;
 
 		// Follow the window's size, so resizing doesn't stretch the picture
 		int framebufferWidth, framebufferHeight;
@@ -1742,19 +1624,21 @@ int main(void)
 			tracer.setLight(capLight, kLightIntensity, kLightRange);
 			tracer.reset();
 		}
+		glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
+		glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
+		glm::mat4 viewProjection = projectionMatrix * viewMatrix;
+		skybox.render(projectionMatrix, viewMatrix);
 		if (usePathTracing) {
+			// Traced ground and mushrooms over the sky; they write depth, so mushrooms in front
+			// of the character hide it
 			TraceCamera camera = {kEyeCenter, viewDirection, kUp, kFoV, aspect};
 			tracer.renderFrame(camera);
-			display.draw(tracer.image(), kTraceWidth, kTraceHeight);
+			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		} else {
-			glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
-			glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
-			glm::mat4 viewProjection = projectionMatrix * viewMatrix;
-			skybox.render(projectionMatrix, viewMatrix);
 			ground.render(viewProjection, capLight, kLightIntensity);
 			mushrooms.render(viewProjection, capLight, kLightIntensity);
-			bot.render(viewProjection, capLight, kLightIntensity);
 		}
+		bot.render(viewProjection, capLight, kLightIntensity);
 
 		glfwSwapBuffers(window);
 

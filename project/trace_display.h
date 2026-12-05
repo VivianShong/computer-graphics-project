@@ -11,17 +11,28 @@
 
 struct TraceDisplay {
 	GLuint textureID = 0;
+	GLuint depthTextureID = 0;
 	GLuint vertexArrayID = 0;
 	GLuint programID = 0;
 	GLint textureSamplerID = -1;
+	GLint depthSamplerID = -1;
+	GLint zNearID = -1;
+	GLint zFarID = -1;
+
+	static void setupTexture(GLuint texture, GLint filter) {
+		glBindTexture(GL_TEXTURE_2D, texture);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
 
 	void initialize(const char *vertPath, const char *fragPath) {
 		glGenTextures(1, &textureID);
-		glBindTexture(GL_TEXTURE_2D, textureID);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		setupTexture(textureID, GL_LINEAR);
+		// Depth isn't blended between neighbouring pixels, or edges would get in-between depths
+		glGenTextures(1, &depthTextureID);
+		setupTexture(depthTextureID, GL_NEAREST);
 		// The vertex shader makes a full-screen triangle from gl_VertexID, so no buffers are needed
 		glGenVertexArrays(1, &vertexArrayID);
 		programID = LoadShadersFromFile(vertPath, fragPath);
@@ -30,27 +41,40 @@ struct TraceDisplay {
 			return;
 		}
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+		depthSamplerID = glGetUniformLocation(programID, "depthSampler");
+		zNearID = glGetUniformLocation(programID, "zNear");
+		zFarID = glGetUniformLocation(programID, "zFar");
 	}
 
-	// pixels: linear HDR colours, width x height, bottom row first
-	void draw(const std::vector<glm::vec3> &pixels, int width, int height) {
+	// pixels: linear HDR colour + coverage; depth: view distance of the traced surfaces.
+	// Both width x height, bottom row first. zNear/zFar must match the OpenGL projection.
+	void draw(const std::vector<glm::vec4> &pixels, const std::vector<float> &depth,
+		int width, int height, float zNear, float zFar) {
 		if (programID == 0) {
 			return;
 		}
-		glBindTexture(GL_TEXTURE_2D, textureID);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, width, height, 0, GL_RGB, GL_FLOAT, pixels.data());
-		glDisable(GL_DEPTH_TEST);
-		glUseProgram(programID);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, depthTextureID);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, width, height, 0, GL_RED, GL_FLOAT, depth.data());
 		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, width, height, 0, GL_RGBA, GL_FLOAT, pixels.data());
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glUseProgram(programID);
 		glUniform1i(textureSamplerID, 0);
+		glUniform1i(depthSamplerID, 1);
+		glUniform1f(zNearID, zNear);
+		glUniform1f(zFarID, zFar);
 		glBindVertexArray(vertexArrayID);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		glBindVertexArray(0);
-		glEnable(GL_DEPTH_TEST);
+		glDisable(GL_BLEND);
 	}
 
 	void cleanup() {
 		glDeleteTextures(1, &textureID);
+		glDeleteTextures(1, &depthTextureID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteProgram(programID);
 	}
