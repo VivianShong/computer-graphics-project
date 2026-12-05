@@ -342,7 +342,9 @@ private:
 		surface.position = ray.origin + ray.direction * best.t;
 		surface.faceNormal = glm::normalize(glm::cross(tri.p1 - tri.p0, tri.p2 - tri.p0));
 		surface.normal = glm::normalize(tri.n0 * w + tri.n1 * best.u + tri.n2 * best.v);
-		if (glm::dot(surface.normal, surface.faceNormal) <= 0.0f) surface.normal = surface.faceNormal;
+		// Use the flat normal if the smooth one faces the wrong way or is NaN (the gill tips have
+		// zero-area triangles); a NaN bounce direction would make the ray search the whole BVH
+		if (!(glm::dot(surface.normal, surface.faceNormal) > 0.0f)) surface.normal = surface.faceNormal;
 		glm::vec2 uv = tri.t0 * w + tri.t1 * best.u + tri.t2 * best.v;
 		surface.albedo = tri.texture >= 0 ? glm::vec3(textures_[tri.texture].sample(uv)) : tri.color;
 		surface.onCharacter = bestBvh == &characterBvh_;
