@@ -352,7 +352,7 @@ static const float kPoseBlendSeconds = 0.4f;
 // Ground: large enough that its far edge meets the sky's horizon
 static const float kGroundHalfSize = 2000.0f;
 // Height of the character's soles
-static const float kGroundHeight = 31.0f;
+static const float kGroundHeight = 27.0f;
 
 // Path tracer: ground colour
 static const glm::vec3 kGroundColor(0.0f, 0.2f, 0.9f);
@@ -367,27 +367,32 @@ static float cameraPitch = 10.0f;             // Up/Down
 // P toggles between path tracing and plain OpenGL, for comparison
 static bool usePathTracing = true;
 
-// Mushrooms beside the path (the path runs from the character towards -z)
+// Mushroom field: square tiles repeated in every direction, so it never ends and looks the same
+// whichever way the character faces. Boardwalks run along x and along z every kBlockSize,
+// splitting each tile into 2 x 2 blocks of mushrooms.
 static const unsigned int kMushroomSeed = 7;
-static const float kPathHalfWidth = 45.0f;     // clear strip the character runs along
-static const float kMushroomSpread = 300.0f;   // how far out from the path they grow
-static const float kPathStartZ = 100.0f;
-static const float kPathEndZ = -1800.0f;
-// Moving: W/S move the mushrooms past the character, A/D turn. The mushrooms repeat on a grid of
-// tiles, kPathLength apart along the path and kTileWidth apart sideways, so the field never ends.
-static const float kPathLength = kPathStartZ - kPathEndZ;
-static const float kTileWidth = 1000.0f;            // wider than the mushroom strip (about 2 x 400)
-static const int kTileCopiesX = 2;                  // tile copies on each side of the first one, sideways
-static const int kTileCopiesZ = 1;                  // and along the path
+static const float kTileSize = 950.0f;                 // one tile: x in [-475, 475), z in [-950, 0)
+static const float kBlockSize = 0.5f * kTileSize;      // distance between parallel paths
+static const float kPathHalfWidth = 45.0f;             // clear strip along each path
+static const float kCrossPathZ = -0.25f * kTileSize;   // a path along x (paths along z are at x = 0, +-475)
+static const int kTileCopies = 2;                      // tile copies on each side of the first one, in x and z
+static const int kTracedTileCopies = 1;                // the same for the path tracer (3 x 3 tiles, for speed)
+static const int kClustersPerTile = 26;
+// Moving: W/S move the mushrooms past the character, A/D turn
 static const float kRunDistancePerSpeed = 60.0f;    // units per second for each unit of runSpeed
 static const float kTurnStepDegrees = 90.0f;        // each A/D press turns this far
 static const float kTurnDegreesPerSecond = 360.0f;  // how fast the turn plays out
 static float targetHeadingDegrees = 0.0f;           // where A/D presses have asked to face
-static const float kClusterSpacing = 70.0f;    // average distance between clusters on one side
-// Tall lamp mushrooms with glowing cyan caps
-static const float kLampSpacing = 500.0f;      // distance along the path, alternating sides
-static const float kLampFirstZ = -60.0f;
-static const float kLampOffset = 90.0f;        // distance of the stem from the path centre
+// Boardwalk: flat wooden planks across the path, with small gaps. The spacing is adjusted
+// slightly so a whole number of planks fits each tile, keeping it even where the tiles join.
+static const float kPlankLength = 16.0f;        // along the path
+static const float kPlankGap = 3.0f;
+static const float kPlankHalfWidth = 38.0f;     // across the path (kPathHalfWidth is 45)
+static const float kPlankThickness = 5.0f;
+static const glm::vec3 kPlankColor(0.45f, 0.30f, 0.18f);   // sRGB wood
+static const float kPlankShadeVariation = 0.15f;           // each plank a little lighter or darker
+// Tall lamp mushrooms with glowing cyan caps: two per tile, in diagonally opposite blocks
+static const float kLampOffset = 90.0f;        // distance of the stem from both paths at a junction
 static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +10 degrees
 // Path tracer: lights under the centre of each lamp's cap, in a small ring around the stem
 // (a light on the stem's axis would be inside the stem and blocked by it)
@@ -612,15 +617,16 @@ struct Mushrooms {
 		return s;
 	}
 
-	// Lamps along the path, alternating sides, each leaning at a random angle
+	// Two lamps beside junctions, in diagonally opposite blocks, each leaning at a random angle
 	static void buildLamps(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices,
 		std::vector<glm::vec3> &lights) {
 		std::mt19937 rng(kMushroomSeed + 1);
 		std::uniform_real_distribution<float> lean(-kLampLeanDegrees, kLampLeanDegrees);
-		float side = -1.0f;
-		for (float z = kLampFirstZ; z > kPathEndZ; z -= kLampSpacing) {
+		const glm::vec2 positions[] = {{kLampOffset, kCrossPathZ - kLampOffset},
+			{-kLampOffset, kCrossPathZ - kBlockSize - kLampOffset}};
+		for (const glm::vec2 &position : positions) {
 			Shape s = lampShape(rng);
-			glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(side * kLampOffset, groundHeight, z));
+			glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(position.x, groundHeight, position.y));
 			transform = glm::rotate(transform, glm::radians(lean(rng)), glm::vec3(0.0f, 0.0f, 1.0f));
 			addMushroom(s, transform, vertices, indices);
 			for (int k = 0; k < kLampLightCount; ++k) {
@@ -629,33 +635,87 @@ struct Mushrooms {
 					kLampLightRing * s.capRadius * sin(angle));
 				lights.push_back(glm::vec3(transform * glm::vec4(light, 1.0f)));
 			}
-			side = -side;
 		}
 	}
 
-	// Clusters of mushrooms on both sides of the path
+	// A box from centre - half to centre + half, without its bottom face (it lies on the ground)
+	static void addBox(const glm::vec3 &centre, const glm::vec3 &half, const glm::vec4 &color,
+		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		const glm::vec3 x(1.0f, 0.0f, 0.0f), y(0.0f, 1.0f, 0.0f), z(0.0f, 0.0f, 1.0f);
+		// Each face: outward normal n and two edge directions r, c with cross(r, c) = n, so the
+		// triangles face outwards (the path tracer only hits front faces)
+		const glm::vec3 faces[5][3] = {{y, z, x}, {x, y, z}, {-x, z, y}, {z, x, y}, {-z, y, x}};
+		for (const auto &face : faces) {
+			glm::vec3 n = face[0], r = face[1] * glm::dot(face[1], half), c = face[2] * glm::dot(face[2], half);
+			glm::vec3 corner = centre + n * std::fabs(glm::dot(n, half)) - r - c;
+			std::vector<glm::vec3> points = {corner, corner + 2.0f * c, corner + 2.0f * r, corner + 2.0f * r + 2.0f * c};
+			addGrid(points, std::vector<glm::vec4>(4, color), 2, 2, glm::mat4(1.0f), vertices, indices);
+		}
+	}
+
+	// Wooden planks along the tile's paths
+	static void buildBoardwalk(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		std::mt19937 rng(kMushroomSeed + 2);
+		std::uniform_real_distribution<float> shade(1.0f - kPlankShadeVariation, 1.0f + kPlankShadeVariation);
+		float y = groundHeight + 0.5f * kPlankThickness;
+		float pitch = plankPitch(kTileSize);
+		// Paths along z, at x = 0 and on the tile's edge (x = +-475 is shared with the next tile)
+		glm::vec3 half(kPlankHalfWidth, 0.5f * kPlankThickness, 0.5f * (pitch - kPlankGap));
+		for (float x : {0.0f, -kBlockSize}) {
+			for (float z = -0.5f * pitch; z > -kTileSize; z -= pitch) {
+				addBox(glm::vec3(x, y, z), half, plankColor(shade(rng)), vertices, indices);
+			}
+		}
+		// Paths along x, with the planks turned 90 degrees; none where they cross the paths along z
+		glm::vec3 crossHalf(0.5f * (pitch - kPlankGap), 0.5f * kPlankThickness, kPlankHalfWidth);
+		for (float z : {kCrossPathZ, kCrossPathZ - kBlockSize}) {
+			for (float x = -0.5f * kTileSize + 0.5f * pitch; x < 0.5f * kTileSize; x += pitch) {
+				if (distanceToPath(x, 0.0f) - 0.5f * pitch < kPlankHalfWidth) continue;
+				addBox(glm::vec3(x, y, z), crossHalf, plankColor(shade(rng)), vertices, indices);
+			}
+		}
+	}
+
+	// Plank spacing (plank + gap) close to the wanted one, with a whole number of planks in `length`
+	static float plankPitch(float length) {
+		return length / std::round(length / (kPlankLength + kPlankGap));
+	}
+
+	static glm::vec4 plankColor(float shade) {
+		return glm::vec4(glm::min(kPlankColor * shade, glm::vec3(1.0f)), 0.0f);
+	}
+
+	// Distance from v to the nearest of the parallel paths at offset + k * kBlockSize
+	static float distanceToPath(float v, float offset) {
+		float d = std::fmod(std::fabs(v - offset), kBlockSize);
+		return std::min(d, kBlockSize - d);
+	}
+
+	// Distance from a point on the ground (x, z) to the nearest path, along x or along z
+	static float distanceToPaths(const glm::vec2 &p) {
+		return std::min(distanceToPath(p.x, 0.0f), distanceToPath(p.y, kCrossPathZ));
+	}
+
+	// Clusters of mushrooms spread evenly over the tile, off the paths
 	static void buildScene(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
 		std::mt19937 rng(kMushroomSeed);
 		std::uniform_real_distribution<float> unit(0.0f, 1.0f);
-		for (float side : {-1.0f, 1.0f}) {
-			for (float z = kPathStartZ; z > kPathEndZ; z -= kClusterSpacing * (0.5f + unit(rng))) {
-				float out = kPathHalfWidth + kMushroomSpread * unit(rng) * unit(rng);
-				glm::vec2 centre(side * out, z);
-				// Mushrooms further from the path can grow bigger
-				float clusterSize = 15.0f + 50.0f * unit(rng) * (out / (kPathHalfWidth + kMushroomSpread));
-				int count = 1 + static_cast<int>(unit(rng) * 5.0f);
-				for (int k = 0; k < count; ++k) {
-					float size = clusterSize * (0.4f + 0.8f * unit(rng));
-					float angle = 2.0f * glm::pi<float>() * unit(rng);
-					glm::vec2 offset = glm::vec2(cos(angle), sin(angle)) * clusterSize * 0.8f * unit(rng);
-					glm::vec2 p = centre + offset;
-					p.x = side * glm::max(side * p.x, kPathHalfWidth);
-					float tilt = glm::radians(12.0f) * unit(rng);
-					glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(p.x, groundHeight, p.y));
-					transform = glm::rotate(transform, tilt, glm::vec3(cos(angle), 0.0f, sin(angle)));
-					transform = glm::rotate(transform, angle, glm::vec3(0.0f, 1.0f, 0.0f));
-					addMushroom(randomShape(rng, size), transform, vertices, indices);
-				}
+		for (int cluster = 0; cluster < kClustersPerTile; ++cluster) {
+			glm::vec2 centre(kTileSize * (unit(rng) - 0.5f), -kTileSize * unit(rng));
+			// Mushrooms further from the paths can grow bigger
+			float clusterSize = 15.0f + 50.0f * unit(rng) * glm::min(distanceToPaths(centre) / (0.5f * kBlockSize), 1.0f);
+			int count = 1 + static_cast<int>(unit(rng) * 5.0f);
+			for (int k = 0; k < count; ++k) {
+				float size = clusterSize * (0.4f + 0.8f * unit(rng));
+				float angle = 2.0f * glm::pi<float>() * unit(rng);
+				glm::vec2 offset = glm::vec2(cos(angle), sin(angle)) * clusterSize * 0.8f * unit(rng);
+				glm::vec2 p = centre + offset;
+				if (distanceToPaths(p) < kPathHalfWidth) continue;
+				float tilt = glm::radians(12.0f) * unit(rng);
+				glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(p.x, groundHeight, p.y));
+				transform = glm::rotate(transform, tilt, glm::vec3(cos(angle), 0.0f, sin(angle)));
+				transform = glm::rotate(transform, angle, glm::vec3(0.0f, 1.0f, 0.0f));
+				addMushroom(randomShape(rng, size), transform, vertices, indices);
 			}
 		}
 	}
@@ -665,6 +725,7 @@ struct Mushrooms {
 		std::vector<GLuint> indices;
 		buildScene(groundHeight, vertices, indices);
 		buildLamps(groundHeight, vertices, indices, lampLights);
+		buildBoardwalk(groundHeight, vertices, indices);
 		indexCount = static_cast<GLsizei>(indices.size());
 		meshVertices = vertices;
 		meshIndices = indices;
@@ -1454,7 +1515,7 @@ static RtTriangle plainTriangle(const glm::vec3 &p0, const glm::vec3 &p1, const 
 // The ground: two triangles facing up (bigger than kGroundHalfSize, as the traced camera moves
 // around the first tile)
 static std::vector<RtTriangle> groundTriangles() {
-	float h = kGroundHalfSize + kPathLength, y = kGroundHeight;
+	float h = kGroundHalfSize + kTileSize, y = kGroundHeight;
 	glm::vec3 a(-h, y, -h), b(-h, y, h), c(h, y, h), d(h, y, -h), up(0.0f, 1.0f, 0.0f);
 	return {plainTriangle(a, b, c, up, kGroundColor), plainTriangle(a, c, d, up, kGroundColor)};
 }
@@ -1530,10 +1591,10 @@ static GLFWwindow *createWindow()
 	return window;
 }
 
-// Keeps the player inside the first tile: x in [-kTileWidth/2, kTileWidth/2), z in [kPathEndZ, kPathStartZ)
+// Keeps the player inside the first tile: x in [-kTileSize/2, kTileSize/2), z in [-kTileSize, 0)
 static glm::vec3 wrapToTile(glm::vec3 p) {
-	p.x -= kTileWidth * std::floor((p.x + 0.5f * kTileWidth) / kTileWidth);
-	p.z -= kPathLength * std::floor((p.z - kPathEndZ) / kPathLength);
+	p.x -= kTileSize * std::floor((p.x + 0.5f * kTileSize) / kTileSize);
+	p.z -= kTileSize * std::floor((p.z + kTileSize) / kTileSize);
 	return p;
 }
 
@@ -1640,7 +1701,7 @@ int main(void)
 	tracer.setStaticScene(groundTriangles());
 	std::vector<RtTriangle> tileTriangles;
 	addMushroomTriangles(mushrooms, 0, tileTriangles);
-	tracer.setTiledScene(tileTriangles, glm::vec2(kTileWidth, kPathLength), glm::ivec2(kTileCopiesX, kTileCopiesZ));
+	tracer.setTiledScene(tileTriangles, glm::vec2(kTileSize), glm::ivec2(kTracedTileCopies));
 
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
@@ -1749,9 +1810,9 @@ int main(void)
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		} else {
 			ground.render(viewProjection, capLight, kLightIntensity);
-			for (int i = -kTileCopiesX; i <= kTileCopiesX; ++i) {
-				for (int k = -kTileCopiesZ; k <= kTileCopiesZ; ++k) {
-					glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), glm::vec3(i * kTileWidth, 0.0f, k * kPathLength));
+			for (int i = -kTileCopies; i <= kTileCopies; ++i) {
+				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
+					glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), glm::vec3(i * kTileSize, 0.0f, k * kTileSize));
 					// Mushrooms are lit in their own (tile) space, so the light is moved there too
 					glm::vec3 tileLight(glm::inverse(tileToWorld) * glm::vec4(capLight, 1.0f));
 					mushrooms.render(viewProjection * tileToWorld, tileLight, kLightIntensity);
