@@ -401,7 +401,7 @@ static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +1
 // (a light on the stem's axis would be inside the stem and blocked by it)
 static const glm::vec3 kLampLightIntensity = glm::vec3(0.3f, 1.0f, 0.95f) * 4e4f;   // per lamp, shared by its ring
 static const float kLampLightRange = 200.0f;
-static const int kLampLightCount = 1;          // lights in each ring
+static const int kLampLightCount = 2;          // lights in each ring
 static const float kLampLightRing = 0.3f;      // ring radius, in cap radii
 static const float kLampLightDrop = 0.4f;      // below the stem top, in cap heights (the rim is at 0.3)
 // OpenGL: lamp light on the character, one light per lamp, shadowed with traced rays

@@ -272,6 +272,13 @@ static glm::vec3 cosineSample(const glm::vec3 &n, unsigned int &rng) {
 
 // ---------------------------------------------------------------- images
 
+// sRGB byte value -> linear, worked out once: pow() is slow and sample() runs for every textured hit
+static const std::vector<float> kSrgbToLinear = [] {
+	std::vector<float> table(256);
+	for (int i = 0; i < 256; ++i) table[i] = std::pow(i / 255.0f, 2.2f);
+	return table;
+}();
+
 // An 8-bit sRGB image kept on the CPU
 struct CpuImage {
 	int width = 0, height = 0, channels = 0;
@@ -294,9 +301,10 @@ struct CpuImage {
 		int x = glm::clamp(static_cast<int>(uv.x * width), 0, width - 1);
 		int y = glm::clamp(static_cast<int>(uv.y * height), 0, height - 1);
 		const unsigned char *p = &pixels[(y * width + x) * channels];
-		glm::vec3 rgb = channels < 3 ? glm::vec3(p[0]) : glm::vec3(p[0], p[1], p[2]);
+		glm::vec3 rgb = channels < 3 ? glm::vec3(kSrgbToLinear[p[0]]) :
+			glm::vec3(kSrgbToLinear[p[0]], kSrgbToLinear[p[1]], kSrgbToLinear[p[2]]);
 		float alpha = (channels == 2 || channels == 4) ? p[channels - 1] / 255.0f : 1.0f;
-		return glm::vec4(glm::pow(rgb / 255.0f, glm::vec3(2.2f)), alpha);
+		return glm::vec4(rgb, alpha);
 	}
 };
 
