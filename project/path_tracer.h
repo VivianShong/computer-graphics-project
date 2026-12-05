@@ -1,5 +1,5 @@
 // Minimal CPU path tracer, all in one file (in the spirit of smallpt). It renders the ground and
-// the mushrooms, lit by one point light (inside the character's cap)
+// the mushrooms, lit by point lights (inside the character's cap and under the lamp mushrooms)
 // OpenGL draws the sky and the character, blended with this image using its coverage and depth. 
 // Samples accumulate until reset() is called.
 // Only main.cpp includes this file, after tiny_gltf.h (which provides stb_image).
@@ -270,15 +270,25 @@ struct TraceCamera {
 
 // ---------------------------------------------------------------- path tracer
 
+struct PointLight {
+	glm::vec3 position, intensity;
+	float range;   // the light fades out by this distance
+};
+
 class PathTracer {
 public:
 	void setStaticScene(std::vector<RtTriangle> triangles) { bvh_.build(std::move(triangles)); reset(); }
 	void setTextures(std::vector<CpuImage> textures) { textures_ = std::move(textures); }
 	// The light only reaches `range`: surfaces further away get no shadow ray and no bounce
 	void setLight(glm::vec3 position, glm::vec3 intensity, float range) {
-		lightPosition_ = position;
-		lightIntensity_ = intensity;
-		lightRange_ = range;
+		lights_[0] = {position, intensity, range};
+	}
+	// Fixed lights (under the lamp mushrooms' caps), all with the same intensity and range
+	void setLampLights(const std::vector<glm::vec3> &positions, glm::vec3 intensity, float range) {
+		lights_.resize(1);
+		for (const glm::vec3 &position : positions) {
+			lights_.push_back({position, intensity, range});
+		}
 	}
 
 	// Start accumulating again (after the camera or the character changed)
@@ -333,23 +343,62 @@ private:
 	}
 
 	bool inLightRange(const glm::vec3 &position) const {
-		glm::vec3 toLight = lightPosition_ - position;
-		return glm::dot(toLight, toLight) < lightRange_ * lightRange_;
+		for (const PointLight &light : lights_) {
+			glm::vec3 toLight = light.position - position;
+			if (glm::dot(toLight, toLight) < light.range * light.range) return true;
+		}
+		return false;
 	}
 
-	// Light from the point light, if nothing is in the way (diffuse surface). It fades
+	// Roughly how bright a light is at `position` (ignoring shadows), used to pick which light to sample
+	static float lightWeight(const PointLight &light, const glm::vec3 &position) {
+		glm::vec3 toLight = light.position - position;
+		float distance2 = std::max(glm::dot(toLight, toLight), 1.0f);
+		float fade = 1.0f - distance2 * distance2 / (light.range * light.range * light.range * light.range);
+		if (fade <= 0.0f) return 0.0f;
+		return (light.intensity.r + light.intensity.g + light.intensity.b) * fade * fade / distance2;
+	}
+
+	// One shadow ray per call: picks one light, brighter ones more often, and divides by the
+	// chance of picking it so the average comes out the same as adding up every light
+	glm::vec3 directLight(const Surface &s, unsigned int &rng) const {
+		float total = 0.0f;
+		for (const PointLight &light : lights_) total += lightWeight(light, s.position);
+		if (total <= 0.0f) return glm::vec3(0.0f);
+		float pick = random01(rng) * total;
+		const PointLight *chosen = nullptr;
+		float chosenWeight = 0.0f;
+		for (const PointLight &light : lights_) {
+			float weight = lightWeight(light, s.position);
+			if (weight <= 0.0f) continue;
+			chosen = &light;
+			chosenWeight = weight;
+			pick -= weight;
+			if (pick <= 0.0f) break;
+		}
+		return lightFrom(*chosen, s) * (total / chosenWeight);
+	}
+
+	// Every light in range, one shadow ray each: no noise from picking a light (used at the first hit)
+	glm::vec3 directLightAll(const Surface &s) const {
+		glm::vec3 sum(0.0f);
+		for (const PointLight &light : lights_) sum += lightFrom(light, s);
+		return sum;
+	}
+
+	// Light from one point light, if nothing is in the way (diffuse surface). It fades
 	// smoothly to zero at the range, so there is no hard edge.
-	glm::vec3 directLight(const Surface &s) const {
-		glm::vec3 toLight = lightPosition_ - s.position;
+	glm::vec3 lightFrom(const PointLight &light, const Surface &s) const {
+		glm::vec3 toLight = light.position - s.position;
 		float distance2 = glm::dot(toLight, toLight), distance = std::sqrt(distance2);
-		float fade = 1.0f - std::pow(distance / lightRange_, 4.0f);
+		float fade = 1.0f - std::pow(distance / light.range, 4.0f);
 		if (fade <= 0.0f) return glm::vec3(0.0f);
 		glm::vec3 wi = toLight / distance;
 		float cosine = glm::dot(s.normal, wi);
 		if (cosine <= 0.0f) return glm::vec3(0.0f);
 		Ray shadow = {s.position + s.faceNormal * kSurfaceOffset, wi};
 		if (bvh_.occluded(shadow, kRayMin, distance)) return glm::vec3(0.0f);
-		return s.albedo / kPi * lightIntensity_ * cosine / distance2 * (fade * fade);
+		return s.albedo / kPi * light.intensity * cosine / distance2 * (fade * fade);
 	}
 
 	// Light reaching surface s after bouncing off other surfaces: a random diffuse path of up to
@@ -359,7 +408,7 @@ private:
 		for (int bounce = 1; bounce <= kMaxBounces; ++bounce) {
 			Ray ray = {s.position + s.faceNormal * kSurfaceOffset, cosineSample(s.normal, rng)};
 			if (!traceClosest(ray, s) || !inLightRange(s.position)) break;
-			radiance += clampBrightness(throughput * directLight(s), kBounceClamp);
+			radiance += clampBrightness(throughput * directLight(s, rng), kBounceClamp);
 			throughput *= s.albedo;
 		}
 		return radiance;
@@ -378,7 +427,7 @@ private:
 		for (int k = 0; k < kBounceSamples; ++k) {
 			bounced += bouncedLight(s, rng);
 		}
-		return directLight(s) + bounced / float(kBounceSamples);
+		return directLightAll(s) + bounced / float(kBounceSamples);
 	}
 
 	void renderRows(const TraceCamera &camera, int firstRow, int rowStep) {
@@ -403,8 +452,8 @@ private:
 
 	Bvh bvh_;
 	std::vector<CpuImage> textures_;
-	glm::vec3 lightPosition_ = glm::vec3(0.0f), lightIntensity_ = glm::vec3(0.0f);
-	float lightRange_ = 1e30f;
+	// lights_[0] is the cap light; the rest are the lamp lights
+	std::vector<PointLight> lights_ = std::vector<PointLight>(1, {glm::vec3(0.0f), glm::vec3(0.0f), 1e30f});
 	// Per pixel: summed light (rgb) and number of traced samples (a); summed view depth
 	std::vector<glm::vec4> sum_ = std::vector<glm::vec4>(kTraceWidth * kTraceHeight, glm::vec4(0.0f));
 	std::vector<float> depthSum_ = std::vector<float>(kTraceWidth * kTraceHeight, 0.0f);

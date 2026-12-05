@@ -336,7 +336,7 @@ static const float kZFar = 30000.0f;
 // Lighting: a point light inside the character's cap (it follows the Head joint)
 static const glm::vec3 kLightIntensity(3e4f, 3e4f, 3e4f);
 static const glm::vec3 kCapLightOffset(0.0f, 10.0f, 0.0f);   // from the Head joint up into the cap
-static const float kLightRange = 500.0f;   // path tracer: the light fades out by this distance
+static const float kLightRange = 300.0f;   // path tracer: the light fades out by this distance
 
 // Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
 static const float normalRunSpeed = 2.5f;
@@ -375,10 +375,17 @@ static const float kPathStartZ = 100.0f;
 static const float kPathEndZ = -1800.0f;
 static const float kClusterSpacing = 70.0f;    // average distance between clusters on one side
 // Tall lamp mushrooms with glowing cyan caps
-static const float kLampSpacing = 300.0f;      // distance along the path, alternating sides
+static const float kLampSpacing = 500.0f;      // distance along the path, alternating sides
 static const float kLampFirstZ = -60.0f;
 static const float kLampOffset = 90.0f;        // distance of the stem from the path centre
 static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +10 degrees
+// Path tracer: lights under the centre of each lamp's cap, in a small ring around the stem
+// (a light on the stem's axis would be inside the stem and blocked by it)
+static const glm::vec3 kLampLightIntensity = glm::vec3(0.3f, 1.0f, 0.95f) * 4e4f;   // per lamp, shared by its ring
+static const float kLampLightRange = 100.0f;
+static const int kLampLightCount = 2;          // lights in each ring
+static const float kLampLightRing = 0.3f;      // ring radius, in cap radii
+static const float kLampLightDrop = 0.4f;      // below the stem top, in cap heights (the rim is at 0.3)
 // Gills: raised white ridges under each cap, running out from the stem
 static const int kGillCount = 30;              // gills at the rim; every other one is shorter
 static const float kGillWidth = 1.0f;          // fraction of the spacing a gill covers
@@ -427,6 +434,7 @@ struct Mushrooms {
 	// Kept on the CPU for the path tracer
 	std::vector<Vertex> meshVertices;
 	std::vector<GLuint> meshIndices;
+	std::vector<glm::vec3> lampLights;
 
 	static const int kSides = 32;
 
@@ -592,7 +600,8 @@ struct Mushrooms {
 	}
 
 	// Lamps along the path, alternating sides, each leaning at a random angle
-	static void buildLamps(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+	static void buildLamps(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices,
+		std::vector<glm::vec3> &lights) {
 		std::mt19937 rng(kMushroomSeed + 1);
 		std::uniform_real_distribution<float> lean(-kLampLeanDegrees, kLampLeanDegrees);
 		float side = -1.0f;
@@ -601,6 +610,12 @@ struct Mushrooms {
 			glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(side * kLampOffset, groundHeight, z));
 			transform = glm::rotate(transform, glm::radians(lean(rng)), glm::vec3(0.0f, 0.0f, 1.0f));
 			addMushroom(s, transform, vertices, indices);
+			for (int k = 0; k < kLampLightCount; ++k) {
+				float angle = 2.0f * glm::pi<float>() * k / kLampLightCount;
+				glm::vec3 light(kLampLightRing * s.capRadius * cos(angle), s.stemHeight - kLampLightDrop * s.capHeight,
+					kLampLightRing * s.capRadius * sin(angle));
+				lights.push_back(glm::vec3(transform * glm::vec4(light, 1.0f)));
+			}
 			side = -side;
 		}
 	}
@@ -636,7 +651,7 @@ struct Mushrooms {
 		std::vector<Vertex> vertices;
 		std::vector<GLuint> indices;
 		buildScene(groundHeight, vertices, indices);
-		buildLamps(groundHeight, vertices, indices);
+		buildLamps(groundHeight, vertices, indices, lampLights);
 		indexCount = static_cast<GLsizei>(indices.size());
 		meshVertices = vertices;
 		meshIndices = indices;
@@ -1549,6 +1564,7 @@ int main(void)
 	tracer.setTextures(textures);
 	glm::vec3 capLight = bot.jointWorldPosition("Head") + kCapLightOffset;
 	tracer.setLight(capLight, kLightIntensity, kLightRange);
+	tracer.setLampLights(mushrooms.lampLights, kLampLightIntensity / float(kLampLightCount), kLampLightRange);
 	std::vector<RtTriangle> sceneTriangles = groundTriangles();
 	addMushroomTriangles(mushrooms, 0, sceneTriangles);
 	tracer.setStaticScene(sceneTriangles);
