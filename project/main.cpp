@@ -289,7 +289,9 @@ struct Character {
 	GLuint jointMatricesID;
 	GLuint lightPositionID;
 	GLuint lightIntensityID;
+	GLuint textureSamplerID;
 	GLuint programID;
+	GLuint textureID = 0;
 
 	tinygltf::Model model;
 
@@ -724,7 +726,7 @@ struct Character {
 
 	void initialize() {
 		// Modify your path if needed
-		if (!loadModel(model, "../project/model/bot/bot.gltf")) {
+		if (!loadModel(model, "../project/model/mycena/mycena.gltf")) {
 			return;
 		}
 
@@ -751,6 +753,32 @@ struct Character {
 		lightPositionID = glGetUniformLocation(programID, "lightPosition");
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 		jointMatricesID = glGetUniformLocation(programID, "jointMatrices");
+		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+
+		textureID = loadBaseColorTexture(model);
+	}
+
+	// Uploads the first glTF image (the colour atlas) as an OpenGL texture
+	static GLuint loadBaseColorTexture(const tinygltf::Model &model) {
+		if (model.images.empty() || model.images[0].image.empty()) {
+			std::cerr << "Model has no texture image." << std::endl;
+			return 0;
+		}
+		const tinygltf::Image &image = model.images[0];
+		GLenum format = image.component == 4 ? GL_RGBA : GL_RGB;
+		GLuint texture;
+		glGenTextures(1, &texture);
+		glBindTexture(GL_TEXTURE_2D, texture);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glTexImage2D(GL_TEXTURE_2D, 0, format, image.width, image.height, 0,
+			format, GL_UNSIGNED_BYTE, image.image.data());
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		glGenerateMipmap(GL_TEXTURE_2D);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		return texture;
 	}
 
 	void bindMesh(std::vector<PrimitiveObject> &primitiveObjects,
@@ -918,14 +946,19 @@ struct Character {
 		glUniform3fv(lightPositionID, 1, &lightPosition[0]);
 		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glUniform1i(textureSamplerID, 0);
+
 		// Draw the GLTF model
 		drawModel(primitiveObjects, model);
 	}
 
 	void cleanup() {
+		glDeleteTextures(1, &textureID);
 		glDeleteProgram(programID);
 	}
-}; 
+};
 
 static void key_callback(GLFWwindow *window, int key, int scancode, int action, int mode)
 {
