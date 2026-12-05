@@ -333,10 +333,10 @@ static const float kFoV = 45.0f;
 static const float kZNear = 10.0f;
 static const float kZFar = 30000.0f;
 
-// Lighting, in front of and above the character
-static const glm::vec3 kLightIntensity(5e6f, 5e6f, 5e6f);
-static const glm::vec3 kLightPosition(0.0f, 500.0f, 800.0f);
-static const float kLightRange = 1000.0f;   // path tracer: the light fades out by this distance
+// Lighting: a point light inside the character's cap (it follows the Head joint)
+static const glm::vec3 kLightIntensity(3e4f, 3e4f, 3e4f);
+static const glm::vec3 kCapLightOffset(0.0f, 10.0f, 0.0f);   // from the Head joint up into the cap
+static const float kLightRange = 500.0f;   // path tracer: the light fades out by this distance
 
 // Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
 static const float normalRunSpeed = 2.5f;
@@ -354,7 +354,7 @@ static const float kGroundHalfSize = 2000.0f;
 // Height of the character's soles
 static const float kGroundHeight = 31.0f;
 
-// Path tracer: lit by the point light kLightPosition / kLightIntensity; the sky is only a background
+// Path tracer: lit by the light in the character's cap; the sky is only a background
 static const glm::vec3 kGroundColor(0.0f, 0.2f, 0.9f);
 static const glm::vec3 kSkylineShift(0.0f, 0.5f, 0.0f);      // matches skylineShift in box.vert
 
@@ -1444,6 +1444,17 @@ struct Character {
 		return triangles;
 	}
 
+	// World position of a joint in the current pose
+	glm::vec3 jointWorldPosition(const std::string &name) const {
+		const tinygltf::Skin &skin = model.skins[0];
+		for (size_t j = 0; j < skin.joints.size(); ++j) {
+			if (model.nodes[skin.joints[j]].name == name) {
+				return glm::vec3(modelMatrix * skinObjects[0].globalJointTransforms[j][3]);
+			}
+		}
+		return glm::vec3(modelMatrix[3]);
+	}
+
 	void cleanup() {
 		glDeleteTextures(1, &textureID);
 		glDeleteProgram(programID);
@@ -1642,7 +1653,8 @@ int main(void)
 	CpuImage skyImage;
 	skyImage.load(skyTexturePath);
 	tracer.setSky(skyImage, skyFaces(skybox), kSkylineShift);
-	tracer.setLight(kLightPosition, kLightIntensity, kLightRange);
+	glm::vec3 capLight = bot.jointWorldPosition("Head") + kCapLightOffset;
+	tracer.setLight(capLight, kLightIntensity, kLightRange);
 	std::vector<RtTriangle> sceneTriangles = groundTriangles();
 	addMushroomTriangles(mushrooms, 0, sceneTriangles);
 	tracer.setStaticScene(sceneTriangles);
@@ -1723,6 +1735,13 @@ int main(void)
 			tracedPitch = cameraPitch;
 			tracedAspect = aspect;
 		}
+		// The light moves with the character's head: old samples were lit from somewhere else
+		glm::vec3 headLight = bot.jointWorldPosition("Head") + kCapLightOffset;
+		if (headLight != capLight) {
+			capLight = headLight;
+			tracer.setLight(capLight, kLightIntensity, kLightRange);
+			tracer.reset();
+		}
 		if (usePathTracing) {
 			TraceCamera camera = {kEyeCenter, viewDirection, kUp, kFoV, aspect};
 			tracer.renderFrame(camera);
@@ -1732,9 +1751,9 @@ int main(void)
 			glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
 			glm::mat4 viewProjection = projectionMatrix * viewMatrix;
 			skybox.render(projectionMatrix, viewMatrix);
-			ground.render(viewProjection, kLightPosition, kLightIntensity);
-			mushrooms.render(viewProjection, kLightPosition, kLightIntensity);
-			bot.render(viewProjection, kLightPosition, kLightIntensity);
+			ground.render(viewProjection, capLight, kLightIntensity);
+			mushrooms.render(viewProjection, capLight, kLightIntensity);
+			bot.render(viewProjection, capLight, kLightIntensity);
 		}
 
 		glfwSwapBuffers(window);

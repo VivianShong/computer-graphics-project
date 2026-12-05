@@ -17,10 +17,10 @@
 
 // ---------------------------------------------------------------- settings
 
-static const int kTraceWidth = 600;        // traced image size (scaled up to the window)
-static const int kTraceHeight = 450;
+static const int kTraceWidth = 800;        // traced image size (scaled up to the window)
+static const int kTraceHeight = 600;
 static const int kMaxBounces = 1;          // diffuse bounces after the first hit
-static const int kBounceSamples = 8;       // bounce paths averaged per pixel each frame (less noise, slower)
+static const int kBounceSamples = 3;       // bounce paths averaged per pixel each frame (less noise, slower)
 static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
 static const float kRayMin = 0.01f;        // ignore hits closer than this
 static const float kSurfaceOffset = 0.05f; // new rays start this far off the surface
@@ -389,7 +389,8 @@ private:
 		float cosine = glm::dot(s.normal, wi);
 		if (cosine <= 0.0f) return glm::vec3(0.0f);
 		Ray shadow = {s.position + s.faceNormal * kSurfaceOffset, wi};
-		if (blocked(shadow, distance, !s.onCharacter)) return glm::vec3(0.0f);
+		// The light is inside the character's cap, so the character never blocks it
+		if (blocked(shadow, distance, false)) return glm::vec3(0.0f);
 		return s.albedo / kPi * lightIntensity_ * cosine / distance2 * (fade * fade);
 	}
 
