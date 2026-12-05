@@ -98,6 +98,31 @@ public:
 
 	const RtTriangle &triangle(int index) const { return triangles_[index]; }
 
+	// Any hit with t in (tMin, maxT), for shadow rays: stops at the first blocker found
+	bool occluded(const Ray &ray, float tMin, float maxT) const {
+		if (nodes_.empty()) return false;
+		glm::vec3 invDir = 1.0f / ray.direction;
+		int stack[64];
+		int top = 0;
+		stack[top++] = 0;
+		while (top > 0) {
+			const BvhNode &node = nodes_[stack[--top]];
+			if (!rayBox(ray.origin, invDir, node.boundsMin, node.boundsMax, tMin, maxT)) continue;
+			if (node.count == 0) {
+				if (top < 62) {
+					stack[top++] = node.firstOrLeft;
+					stack[top++] = node.firstOrLeft + 1;
+				}
+				continue;
+			}
+			for (int i = node.firstOrLeft; i < node.firstOrLeft + node.count; ++i) {
+				float t, u, v;
+				if (rayTriangle(ray, triangles_[i], tMin, maxT, t, u, v)) return true;
+			}
+		}
+		return false;
+	}
+
 	// Closest hit with t in (tMin, hit.t); hit.t must be set to the max distance first
 	bool intersect(const Ray &ray, float tMin, TriangleHit &hit) const {
 		if (nodes_.empty()) return false;
@@ -326,9 +351,8 @@ private:
 
 	// Any hit closer than maxT (shadow rays), skipping the character's see-through texels
 	bool blocked(const Ray &ray, float maxT, bool includeCharacter) const {
+		if (staticBvh_.occluded(ray, kRayMin, maxT)) return true;
 		TriangleHit hit;
-		hit.t = maxT;
-		if (staticBvh_.intersect(ray, kRayMin, hit)) return true;
 		float tMin = kRayMin;
 		for (int tries = 0; includeCharacter && tries < 8; ++tries) {
 			hit.t = maxT;
