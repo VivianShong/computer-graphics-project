@@ -373,9 +373,16 @@ static const float kPathHalfWidth = 45.0f;     // clear strip the character runs
 static const float kMushroomSpread = 300.0f;   // how far out from the path they grow
 static const float kPathStartZ = 100.0f;
 static const float kPathEndZ = -1800.0f;
-// Running: W moves the mushrooms towards the camera; the path repeats every kPathLength
+// Moving: W/S move the mushrooms past the character, A/D turn. The mushrooms repeat on a grid of
+// tiles, kPathLength apart along the path and kTileWidth apart sideways, so the field never ends.
 static const float kPathLength = kPathStartZ - kPathEndZ;
-static const float kRunDistancePerSpeed = 60.0f;   // units per second for each unit of runSpeed
+static const float kTileWidth = 1000.0f;            // wider than the mushroom strip (about 2 x 400)
+static const int kTileCopiesX = 2;                  // tile copies on each side of the first one, sideways
+static const int kTileCopiesZ = 1;                  // and along the path
+static const float kRunDistancePerSpeed = 60.0f;    // units per second for each unit of runSpeed
+static const float kTurnStepDegrees = 90.0f;        // each A/D press turns this far
+static const float kTurnDegreesPerSecond = 360.0f;  // how fast the turn plays out
+static float targetHeadingDegrees = 0.0f;           // where A/D presses have asked to face
 static const float kClusterSpacing = 70.0f;    // average distance between clusters on one side
 // Tall lamp mushrooms with glowing cyan caps
 static const float kLampSpacing = 500.0f;      // distance along the path, alternating sides
@@ -1444,10 +1451,11 @@ static RtTriangle plainTriangle(const glm::vec3 &p0, const glm::vec3 &p1, const 
 	return t;
 }
 
-// The ground: two triangles facing up (longer ahead, as the traced camera moves along the path)
+// The ground: two triangles facing up (bigger than kGroundHalfSize, as the traced camera moves
+// around the first tile)
 static std::vector<RtTriangle> groundTriangles() {
-	float h = kGroundHalfSize, y = kGroundHeight;
-	glm::vec3 a(-h, y, -h - kPathLength), b(-h, y, h), c(h, y, h), d(h, y, -h - kPathLength), up(0.0f, 1.0f, 0.0f);
+	float h = kGroundHalfSize + kPathLength, y = kGroundHeight;
+	glm::vec3 a(-h, y, -h), b(-h, y, h), c(h, y, h), d(h, y, -h), up(0.0f, 1.0f, 0.0f);
 	return {plainTriangle(a, b, c, up, kGroundColor), plainTriangle(a, c, d, up, kGroundColor)};
 }
 
@@ -1480,6 +1488,11 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 
 	if (key == GLFW_KEY_W && action == GLFW_RELEASE)
 		runSpeed = normalRunSpeed;
+
+	if (key == GLFW_KEY_A && action == GLFW_PRESS)
+		targetHeadingDegrees -= kTurnStepDegrees;
+	if (key == GLFW_KEY_D && action == GLFW_PRESS)
+		targetHeadingDegrees += kTurnStepDegrees;
 
 	if (action == GLFW_PRESS || action == GLFW_REPEAT)
 	{
@@ -1517,6 +1530,13 @@ static GLFWwindow *createWindow()
 	return window;
 }
 
+// Keeps the player inside the first tile: x in [-kTileWidth/2, kTileWidth/2), z in [kPathEndZ, kPathStartZ)
+static glm::vec3 wrapToTile(glm::vec3 p) {
+	p.x -= kTileWidth * std::floor((p.x + 0.5f * kTileWidth) / kTileWidth);
+	p.z -= kPathLength * std::floor((p.z - kPathEndZ) / kPathLength);
+	return p;
+}
+
 // Lamp lights for the OpenGL character: one light per lamp in range, at the centre of its ring,
 // dimmed by the fraction of the ring's lights that shadow rays from `from` reach through the
 // traced ground and mushrooms
@@ -1528,10 +1548,12 @@ static void characterLamps(const PathTracer &tracer, const std::vector<glm::vec3
 		glm::vec3 centre(0.0f);
 		for (int k = 0; k < kLampLightCount; ++k) centre += lampLights[first + k];
 		centre /= float(kLampLightCount);
+		glm::vec3 shift = tracer.nearestCopy(centre, from) - centre;   // the lamp's nearest tile copy
+		centre += shift;
 		if (glm::length(centre - from) >= kCharacterLampRange) continue;
 		int visible = 0;
 		for (int k = 0; k < kLampLightCount; ++k) {
-			if (tracer.visible(from, lampLights[first + k])) ++visible;
+			if (tracer.visible(from, lampLights[first + k] + shift)) ++visible;
 		}
 		if (visible == 0) continue;
 		positions.push_back(centre);
@@ -1612,33 +1634,23 @@ int main(void)
 	tracer.setTextures(textures);
 	glm::vec3 capLight = bot.jointWorldPosition("Head") + kCapLightOffset;
 	tracer.setLight(capLight, kLightIntensity, kLightRange);
-	// Two copies of the path, one kPathLength apart, so looping back to the start has no visible jump.
-	// The traced scene stays put; the camera and cap light move along it instead.
-	std::vector<glm::vec3> lampLights = mushrooms.lampLights;
-	for (const glm::vec3 &light : mushrooms.lampLights) {
-		lampLights.push_back(light - glm::vec3(0.0f, 0.0f, kPathLength));
-	}
-	tracer.setLampLights(lampLights, kLampLightIntensity / float(kLampLightCount), kLampLightRange);
-	std::vector<RtTriangle> sceneTriangles = groundTriangles();
-	addMushroomTriangles(mushrooms, 0, sceneTriangles);
-	std::vector<RtTriangle> pathCopy;
-	addMushroomTriangles(mushrooms, 0, pathCopy);
-	for (RtTriangle t : pathCopy) {
-		t.p0.z -= kPathLength;
-		t.p1.z -= kPathLength;
-		t.p2.z -= kPathLength;
-		sceneTriangles.push_back(t);
-	}
-	tracer.setStaticScene(sceneTriangles);
+	// The mushrooms (and their lamp lights) repeat on a grid of tiles. The traced scene stays put;
+	// the camera and cap light move through it instead.
+	tracer.setLampLights(mushrooms.lampLights, kLampLightIntensity / float(kLampLightCount), kLampLightRange);
+	tracer.setStaticScene(groundTriangles());
+	std::vector<RtTriangle> tileTriangles;
+	addMushroomTriangles(mushrooms, 0, tileTriangles);
+	tracer.setTiledScene(tileTriangles, glm::vec2(kTileWidth, kPathLength), glm::ivec2(kTileCopiesX, kTileCopiesZ));
 
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
 	float tracedYaw = cameraYaw, tracedPitch = cameraPitch;
 	float tracedAspect = 0.0f;
 	std::vector<glm::vec3> lampPositions, lampIntensities;
-	// How far the mushrooms have moved towards the camera (wraps at kPathLength), and the value
-	// the traced samples were made with
-	float pathOffset = 0.0f, tracedOffset = 0.0f;
+	// The player's position in the scene (kept inside the first tile) and heading (0 = down the
+	// path, along -z), and the values the traced samples were made with
+	glm::vec3 playerPosition(0.0f), tracedPosition(0.0f);
+	float heading = 0.0f, tracedHeading = 0.0f;
 
 	// Animation clock: only advances while W is held, so releasing W freezes the pose.
 	float animTime = kStartPoseTime;
@@ -1657,7 +1669,10 @@ int main(void)
 		float deltaTime = float(now - lastTime);
 		lastTime = now;
 
-		bool isRunning = glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS;
+		// W = forwards, S = backwards (same run animation); A/D presses turn (see key_callback)
+		float moveDirection = (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS ? 1.0f : 0.0f) -
+			(glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS ? 1.0f : 0.0f);
+		bool isRunning = moveDirection != 0.0f;
 		float weightStep = deltaTime / kPoseBlendSeconds;
 		float previousWeight = standingWeight;
 		if (isRunning) {
@@ -1670,11 +1685,18 @@ int main(void)
 				animTime = kStartPoseTime;
 			}
 		}
+		// The player stands at the world origin facing -z; the scene moves and turns around it
+		float turnLeft = glm::radians(targetHeadingDegrees) - heading;
+		float turnStep = glm::radians(kTurnDegreesPerSecond) * deltaTime;
+		heading = std::fabs(turnLeft) <= turnStep ? glm::radians(targetHeadingDegrees) : heading + glm::sign(turnLeft) * turnStep;
+		glm::mat4 worldToSceneRotation = glm::rotate(glm::mat4(1.0f), -heading, kUp);
 		if (isRunning) {
-			pathOffset = std::fmod(pathOffset + deltaTime * runSpeed * kRunDistancePerSpeed, kPathLength);
+			glm::vec3 forward(worldToSceneRotation * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f));
+			float distance = moveDirection * deltaTime * runSpeed * kRunDistancePerSpeed;
+			playerPosition = wrapToTile(playerPosition + forward * distance);
 		}
-		// World position = path position + pathShift
-		glm::vec3 pathShift(0.0f, 0.0f, pathOffset);
+		glm::mat4 worldToScene = glm::translate(glm::mat4(1.0f), playerPosition) * worldToSceneRotation;
+		glm::mat4 sceneToWorld = glm::inverse(worldToScene);
 		if (isRunning || standingWeight != previousWeight) {
 			float smoothWeight = glm::smoothstep(0.0f, 1.0f, standingWeight);
 			bot.updateBlended(animTime, smoothWeight);
@@ -1707,10 +1729,11 @@ int main(void)
 		// The light moves with the character's head, and the mushrooms move when running: old
 		// samples are out of date
 		glm::vec3 headLight = bot.jointWorldPosition("Head") + kCapLightOffset;
-		if (headLight != capLight || pathOffset != tracedOffset) {
+		if (headLight != capLight || playerPosition != tracedPosition || heading != tracedHeading) {
 			capLight = headLight;
-			tracedOffset = pathOffset;
-			tracer.setLight(capLight - pathShift, kLightIntensity, kLightRange);
+			tracedPosition = playerPosition;
+			tracedHeading = heading;
+			tracer.setLight(glm::vec3(worldToScene * glm::vec4(capLight, 1.0f)), kLightIntensity, kLightRange);
 			tracer.reset();
 		}
 		glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
@@ -1720,18 +1743,24 @@ int main(void)
 		if (usePathTracing) {
 			// Traced ground and mushrooms over the sky; they write depth, so mushrooms in front
 			// of the character hide it
-			TraceCamera camera = {kEyeCenter - pathShift, viewDirection, kUp, kFoV, aspect};
+			TraceCamera camera = {glm::vec3(worldToScene * glm::vec4(kEyeCenter, 1.0f)),
+				glm::vec3(worldToSceneRotation * glm::vec4(viewDirection, 0.0f)), kUp, kFoV, aspect};
 			tracer.renderFrame(camera);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		} else {
 			ground.render(viewProjection, capLight, kLightIntensity);
-			for (float copy : {0.0f, kPathLength}) {
-				glm::vec3 shift = pathShift - glm::vec3(0.0f, 0.0f, copy);
-				mushrooms.render(viewProjection * glm::translate(glm::mat4(1.0f), shift), capLight - shift, kLightIntensity);
+			for (int i = -kTileCopiesX; i <= kTileCopiesX; ++i) {
+				for (int k = -kTileCopiesZ; k <= kTileCopiesZ; ++k) {
+					glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), glm::vec3(i * kTileWidth, 0.0f, k * kPathLength));
+					// Mushrooms are lit in their own (tile) space, so the light is moved there too
+					glm::vec3 tileLight(glm::inverse(tileToWorld) * glm::vec4(capLight, 1.0f));
+					mushrooms.render(viewProjection * tileToWorld, tileLight, kLightIntensity);
+				}
 			}
 		}
-		characterLamps(tracer, lampLights, bot.jointWorldPosition("Head") - pathShift, lampPositions, lampIntensities);
-		for (glm::vec3 &position : lampPositions) position += pathShift;   // back to world space
+		glm::vec3 head(worldToScene * glm::vec4(bot.jointWorldPosition("Head"), 1.0f));
+		characterLamps(tracer, mushrooms.lampLights, head, lampPositions, lampIntensities);
+		for (glm::vec3 &position : lampPositions) position = glm::vec3(sceneToWorld * glm::vec4(position, 1.0f));
 		bot.setLamps(lampPositions, lampIntensities, kCharacterLampRange);
 		bot.render(viewProjection, capLight, kLightIntensity);
 
