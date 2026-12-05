@@ -365,6 +365,9 @@ static const float maxCameraPitch = 80.0f;   // stop before looking straight dow
 static float cameraYaw = 0.0f;               // Left/Right
 static float cameraPitch = 10.0f;             // Up/Down
 
+// P toggles between path tracing and plain OpenGL, for comparison
+static bool usePathTracing = true;
+
 // Mushrooms beside the path (the path runs from the character towards -z)
 static const unsigned int kMushroomSeed = 7;
 static const float kPathHalfWidth = 45.0f;     // clear strip the character runs along
@@ -1539,6 +1542,9 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 			cameraPitch = glm::max(cameraPitch - cameraStepDegrees, -maxCameraPitch);
 	}
 
+	if (key == GLFW_KEY_P && action == GLFW_PRESS)
+		usePathTracing = !usePathTracing;
+
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
 }
@@ -1615,6 +1621,16 @@ int main(void)
 	Mushrooms mushrooms;
 	mushrooms.initialize(kGroundHeight);
 
+	// Without path tracing, OpenGL draws the ground too
+	Ground ground;
+	ground.initialize(kGroundHeight, kGroundHalfSize);
+
+	// The OpenGL shaders fade out with the same light range as the path tracer
+	for (GLuint program : {mushrooms.programID, ground.programID, bot.programID}) {
+		glUseProgram(program);
+		glUniform1f(glGetUniformLocation(program, "lightRange"), kLightRange);
+	}
+
 	// The whole picture is path traced on the CPU; texture 0 = mushrooms, 1 = character
 	PathTracer tracer;
 	std::vector<CpuImage> textures(2);
@@ -1635,6 +1651,8 @@ int main(void)
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
 	float tracedYaw = cameraYaw, tracedPitch = cameraPitch;
+	float tracedAspect = 0.0f;
+	bool wasPathTracing = usePathTracing;
 
 	// Animation clock: only advances while W is held, so releasing W freezes the pose.
 	float animTime = kStartPoseTime;
@@ -1670,9 +1688,27 @@ int main(void)
 			float smoothWeight = glm::smoothstep(0.0f, 1.0f, standingWeight);
 			bot.updateBlended(animTime, smoothWeight);
 			bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift * smoothWeight, 0.0f)) * runningModel;
+			if (usePathTracing) {
+				tracer.setCharacter(bot.tracedTriangles(1));
+				tracer.reset();
+			}
+		}
+		// Switched back to path tracing: the character may have moved in the meantime
+		if (usePathTracing && !wasPathTracing) {
 			tracer.setCharacter(bot.tracedTriangles(1));
 			tracer.reset();
 		}
+		wasPathTracing = usePathTracing;
+
+		// Follow the window's size, so resizing doesn't stretch the picture
+		int framebufferWidth, framebufferHeight;
+		glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+		if (framebufferWidth == 0 || framebufferHeight == 0) {
+			glfwPollEvents();   // minimised
+			continue;
+		}
+		glViewport(0, 0, framebufferWidth, framebufferHeight);
+		float aspect = (float)framebufferWidth / framebufferHeight;
 
 		// View direction from yaw/pitch (0, 0 = horizontal along -z); camera position stays fixed
 		float yaw = glm::radians(cameraYaw);
@@ -1681,21 +1717,33 @@ int main(void)
 			sin(pitch),
 			-cos(pitch) * cos(yaw));
 		// Old samples belong to a different view, so start again when the camera turns
-		if (cameraYaw != tracedYaw || cameraPitch != tracedPitch) {
+		if (cameraYaw != tracedYaw || cameraPitch != tracedPitch || aspect != tracedAspect) {
 			tracer.reset();
 			tracedYaw = cameraYaw;
 			tracedPitch = cameraPitch;
+			tracedAspect = aspect;
 		}
-		TraceCamera camera = {kEyeCenter, viewDirection, kUp, kFoV, (float)kWindowWidth / kWindowHeight};
-		tracer.renderFrame(camera);
-		display.draw(tracer.image(), kTraceWidth, kTraceHeight);
+		if (usePathTracing) {
+			TraceCamera camera = {kEyeCenter, viewDirection, kUp, kFoV, aspect};
+			tracer.renderFrame(camera);
+			display.draw(tracer.image(), kTraceWidth, kTraceHeight);
+		} else {
+			glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
+			glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
+			glm::mat4 viewProjection = projectionMatrix * viewMatrix;
+			skybox.render(projectionMatrix, viewMatrix);
+			ground.render(viewProjection, kLightPosition, kLightIntensity);
+			mushrooms.render(viewProjection, kLightPosition, kLightIntensity);
+			bot.render(viewProjection, kLightPosition, kLightIntensity);
+		}
 
 		glfwSwapBuffers(window);
 
 		++fpsFrames;
 		if (now - fpsTimer >= 1.0) {
 			float fps = float(fpsFrames / (now - fpsTimer));
-			std::string title = std::string(kWindowTitle) + " | " + std::to_string(int(fps + 0.5f)) + " FPS";
+			std::string title = std::string(kWindowTitle) + (usePathTracing ? " | path traced | " : " | OpenGL | ") +
+				std::to_string(int(fps + 0.5f)) + " FPS";
 			glfwSetWindowTitle(window, title.c_str());
 			fpsTimer = now;
 			fpsFrames = 0;
@@ -1705,6 +1753,7 @@ int main(void)
 
 	bot.cleanup();
 	mushrooms.cleanup();
+	ground.cleanup();
 	display.cleanup();
 	skybox.cleanup();
 	glfwTerminate();
