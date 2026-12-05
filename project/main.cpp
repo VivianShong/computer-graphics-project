@@ -21,6 +21,7 @@
 #include <cstring>
 #include <iostream>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <random>
 #include <string>
@@ -40,6 +41,7 @@ static const char *groundVertPath = "../project/shader/ground.vert";
 static const char *groundFragPath = "../project/shader/ground.frag";
 static const char *mushroomVertPath = "../project/shader/mushroom.vert";
 static const char *mushroomFragPath = "../project/shader/mushroom.frag";
+static const char *mushroomTexturePath = "../mycena_chlorophos/textures/mushrooms_baseColor.png";
 
 static GLuint LoadTextureTileBox(const char *texture_file_path) {
     int w, h, channels;
@@ -374,6 +376,14 @@ static const glm::vec3 kGillColor(1.0f, 1.0f, 1.0f);
 static const glm::vec3 kUndersideTint(0.55f, 0.25f, 0.85f);
 static const float kUndersideTintAmount = 0.5f;
 static const float kUndersideShade = 0.8f;
+// Painted mushroom texture (2048 x 2048): cap discs as (centre x, centre y, radius), in pixels
+static const float kAtlasSize = 2048.0f;
+static const glm::vec3 kCapDiscs[] = {
+	{1081, 318, 307}, {1791, 170, 164}, {1744, 466, 119}, {1510, 840, 200}, {270, 1102, 265},
+	{201, 1579, 196}, {583, 1590, 154}, {1002, 1431, 223}, {1447, 1431, 217}, {1389, 1802, 148},
+};
+static const int kCapDiscCount = sizeof(kCapDiscs) / sizeof(kCapDiscs[0]);
+static const float kDiscFill = 0.95f;          // use slightly less than the whole disc
 
 // Procedurally modelled mushrooms: each one is a stem and a cap built as
 // surfaces of revolution, with random size, shape, tilt and colour
@@ -382,11 +392,14 @@ struct Mushrooms {
 		glm::vec3 position;
 		glm::vec3 normal;
 		glm::vec4 color;
+		glm::vec2 uv;      // texture coordinate; negative = untextured (gills use their colour)
 	};
 	struct Shape {
 		float stemHeight, stemRadius, capRadius, capHeight, bend, glow;
 		glm::vec3 capColor, stemColor;
 	};
+	// Texture coordinate for a lathe point: (fraction of the way around, profile point)
+	using UvFunction = std::function<glm::vec2(float, glm::vec2)>;
 
 	GLuint vertexArrayID = 0;
 	GLuint vertexBufferID = 0;
@@ -396,13 +409,15 @@ struct Mushrooms {
 	GLint lightPositionID = -1;
 	GLint lightIntensityID = -1;
 	GLsizei indexCount = 0;
+	GLuint textureID = 0;
+	GLint textureSamplerID = -1;
 
 	static const int kSides = 32;
 
 	// Sweeps a 2D profile (radius, height) around the y axis; points are pushed
 	// sideways by bend * (y / bendHeight)^2 so the stem curves
 	static void addLathe(const std::vector<glm::vec2> &profile, const glm::vec4 &color,
-		const glm::mat4 &transform, float bend, float bendHeight,
+		const glm::mat4 &transform, float bend, float bendHeight, const UvFunction &uvOf,
 		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
 		GLuint first = static_cast<GLuint>(vertices.size());
 		glm::mat3 normalTransform = glm::mat3(transform);
@@ -417,7 +432,7 @@ struct Mushrooms {
 				glm::vec3 position = radial * profile[i].x + glm::vec3(bend * t * t, profile[i].y, 0.0f);
 				glm::vec3 normal = radial * profileNormal.x + glm::vec3(0.0f, profileNormal.y, 0.0f);
 				vertices.push_back({glm::vec3(transform * glm::vec4(position, 1.0f)),
-					glm::normalize(normalTransform * normal), color});
+					glm::normalize(normalTransform * normal), color, uvOf(float(j) / kSides, profile[i])});
 			}
 		}
 		addGridIndices(first, rings, kSides + 1, indices);
@@ -444,7 +459,7 @@ struct Mushrooms {
 				glm::vec3 alongCols = points[i * cols + glm::min(j + 1, cols - 1)] - points[i * cols + glm::max(j - 1, 0)];
 				glm::vec3 normal = glm::normalize(glm::cross(alongRows, alongCols));
 				vertices.push_back({glm::vec3(transform * glm::vec4(points[i * cols + j], 1.0f)),
-					glm::normalize(normalTransform * normal), colors[i * cols + j]});
+					glm::normalize(normalTransform * normal), colors[i * cols + j], glm::vec2(-1.0f)});
 			}
 		}
 		addGridIndices(first, rows, cols, indices);
@@ -501,13 +516,23 @@ struct Mushrooms {
 		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
 		float h = s.stemHeight, r = s.stemRadius, R = s.capRadius, H = s.capHeight, b = s.bend;
 		float rim = h - 0.3f * H;
+		// Each mushroom picks a painted cap disc (from its size, so the layout stays the same)
+		int pick = static_cast<int>(s.capRadius * 1000.0f);
+		glm::vec3 disc = kCapDiscs[pick % kCapDiscCount] / kAtlasSize;
+		// Caps: projected from above onto the disc
+		UvFunction capUv = [&](float around, glm::vec2 point) {
+			float angle = 2.0f * glm::pi<float>() * around;
+			return glm::vec2(disc) + glm::vec2(cos(angle), sin(angle)) * disc.z * kDiscFill * point.x / R;
+		};
+		// Stem: no texture, it uses its colour
+		UvFunction noUv = [](float, glm::vec2) { return glm::vec2(-1.0f); };
 		// Stem with a flared base, narrowing towards the cap
 		addLathe({{r * 1.6f, 0.0f}, {r * 1.15f, 0.06f * h}, {r, 0.3f * h}, {r * 0.9f, 0.7f * h}, {r * 0.8f, h}},
-			glm::vec4(s.stemColor, 0.2f), transform, b, h, vertices, indices);
+			glm::vec4(s.stemColor, 0.2f), transform, b, h, noUv, vertices, indices);
 		// Underside of the cap, from the stem out to the rim, with gills on it.
 		// The cap is bent as one piece (bendHeight = rim) so its rings stay lined up.
 		std::vector<glm::vec2> underside = {{r * 0.8f, h}, {R * 0.6f, h - 0.12f * H}, {R, rim}};
-		addLathe(underside, glm::vec4(undersideColor(s), 0.5f * s.glow), transform, b, rim, vertices, indices);
+		addLathe(underside, glm::vec4(undersideColor(s), 0.5f * s.glow), transform, b, rim, capUv, vertices, indices);
 		addGills(s, underside, transform, vertices, indices);
 		// Bell-shaped cap, from the rim up to the tip
 		std::vector<glm::vec2> bell;
@@ -515,7 +540,7 @@ struct Mushrooms {
 			float a = 0.5f * glm::pi<float>() * i / 10.0f;
 			bell.push_back({R * pow(cos(a), 1.4f), rim + 1.3f * H * sin(a)});
 		}
-		addLathe(bell, glm::vec4(s.capColor, s.glow), transform, b, rim, vertices, indices);
+		addLathe(bell, glm::vec4(s.capColor, s.glow), transform, b, rim, capUv, vertices, indices);
 	}
 
 	static Shape randomShape(std::mt19937 &rng, float size) {
@@ -607,7 +632,9 @@ struct Mushrooms {
 		glEnableVertexAttribArray(1);
 		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, normal));
 		glEnableVertexAttribArray(2);
-		glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, color));		
+		glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, color));
+		glEnableVertexAttribArray(3);
+		glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, uv));
 		glGenBuffers(1, &indexBufferID);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 		glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
@@ -621,6 +648,8 @@ struct Mushrooms {
 		mvpMatrixID = glGetUniformLocation(programID, "MVP");
 		lightPositionID = glGetUniformLocation(programID, "lightPosition");
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+		textureID = LoadTextureTileBox(mushroomTexturePath);
 	}
 
 	void render(const glm::mat4 &viewProjection,
@@ -632,6 +661,9 @@ struct Mushrooms {
 		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &viewProjection[0][0]);
 		glUniform3fv(lightPositionID, 1, &lightPosition[0]);
 		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glUniform1i(textureSamplerID, 0);
 		glBindVertexArray(vertexArrayID);
 		glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
 		glBindVertexArray(0);
@@ -641,6 +673,7 @@ struct Mushrooms {
 		glDeleteBuffers(1, &vertexBufferID);
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteTextures(1, &textureID);
 		glDeleteProgram(programID);
 	}
 };
