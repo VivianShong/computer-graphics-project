@@ -279,6 +279,27 @@ struct PointLight {
 class PathTracer {
 public:
 	void setStaticScene(std::vector<RtTriangle> triangles) { bvh_.build(std::move(triangles)); reset(); }
+	// Triangles repeated on a grid, period.x apart along x and period.y apart along z, with
+	// `copies` extra copies on each side. Only one copy is stored: rays are shifted instead.
+	void setTiledScene(std::vector<RtTriangle> triangles, glm::vec2 period, glm::ivec2 copies) {
+		tileBvh_.build(std::move(triangles));
+		tilePeriod_ = period;
+		tileOffsets_.clear();
+		for (int i = -copies.x; i <= copies.x; ++i) {
+			for (int k = -copies.y; k <= copies.y; ++k) {
+				tileOffsets_.push_back(glm::vec3(i * period.x, 0.0f, k * period.y));
+			}
+		}
+		reset();
+	}
+	// `point` moved by whole tile periods to be as close as possible to `near`
+	glm::vec3 nearestCopy(const glm::vec3 &point, const glm::vec3 &near) const {
+		if (tilePeriod_.x <= 0.0f || tilePeriod_.y <= 0.0f) return point;
+		glm::vec3 d = point - near;
+		d.x -= tilePeriod_.x * std::round(d.x / tilePeriod_.x);
+		d.z -= tilePeriod_.y * std::round(d.z / tilePeriod_.y);
+		return near + d;
+	}
 	void setTextures(std::vector<CpuImage> textures) { textures_ = std::move(textures); }
 	// The light only reaches `range`: surfaces further away get no shadow ray and no bounce
 	void setLight(glm::vec3 position, glm::vec3 intensity, float range) {
@@ -326,7 +347,7 @@ public:
 		glm::vec3 toPoint = to - from;
 		float distance = glm::length(toPoint);
 		Ray ray = {from, toPoint / distance};
-		return !bvh_.occluded(ray, kRayMin, distance);
+		return !occluded(ray, distance);
 	}
 
 private:
@@ -337,8 +358,14 @@ private:
 	bool traceClosest(const Ray &ray, Surface &surface) const {
 		TriangleHit best;
 		best.t = 1e30f;
-		if (!bvh_.intersect(ray, kRayMin, best)) return false;
-		const RtTriangle &tri = bvh_.triangle(best.triangle);
+		const Bvh *hitBvh = nullptr;
+		if (bvh_.intersect(ray, kRayMin, best)) hitBvh = &bvh_;
+		for (const glm::vec3 &offset : tileOffsets_) {
+			Ray local = {ray.origin - offset, ray.direction};
+			if (tileBvh_.intersect(local, kRayMin, best)) hitBvh = &tileBvh_;
+		}
+		if (hitBvh == nullptr) return false;
+		const RtTriangle &tri = hitBvh->triangle(best.triangle);
 		float w = 1.0f - best.u - best.v;
 		surface.position = ray.origin + ray.direction * best.t;
 		surface.faceNormal = glm::normalize(glm::cross(tri.p1 - tri.p0, tri.p2 - tri.p0));
@@ -351,17 +378,27 @@ private:
 		return true;
 	}
 
+	// Any hit before maxT, in the fixed scene or any tile copy
+	bool occluded(const Ray &ray, float maxT) const {
+		if (bvh_.occluded(ray, kRayMin, maxT)) return true;
+		for (const glm::vec3 &offset : tileOffsets_) {
+			Ray local = {ray.origin - offset, ray.direction};
+			if (tileBvh_.occluded(local, kRayMin, maxT)) return true;
+		}
+		return false;
+	}
+
 	bool inLightRange(const glm::vec3 &position) const {
 		for (const PointLight &light : lights_) {
-			glm::vec3 toLight = light.position - position;
+			glm::vec3 toLight = nearestCopy(light.position, position) - position;
 			if (glm::dot(toLight, toLight) < light.range * light.range) return true;
 		}
 		return false;
 	}
 
 	// Roughly how bright a light is at `position` (ignoring shadows), used to pick which light to sample
-	static float lightWeight(const PointLight &light, const glm::vec3 &position) {
-		glm::vec3 toLight = light.position - position;
+	float lightWeight(const PointLight &light, const glm::vec3 &position) const {
+		glm::vec3 toLight = nearestCopy(light.position, position) - position;
 		float distance2 = std::max(glm::dot(toLight, toLight), 1.0f);
 		float fade = 1.0f - distance2 * distance2 / (light.range * light.range * light.range * light.range);
 		if (fade <= 0.0f) return 0.0f;
@@ -398,7 +435,7 @@ private:
 	// Light from one point light, if nothing is in the way (diffuse surface). It fades
 	// smoothly to zero at the range, so there is no hard edge.
 	glm::vec3 lightFrom(const PointLight &light, const Surface &s) const {
-		glm::vec3 toLight = light.position - s.position;
+		glm::vec3 toLight = nearestCopy(light.position, s.position) - s.position;
 		float distance2 = glm::dot(toLight, toLight), distance = std::sqrt(distance2);
 		float fade = 1.0f - std::pow(distance / light.range, 4.0f);
 		if (fade <= 0.0f) return glm::vec3(0.0f);
@@ -406,7 +443,7 @@ private:
 		float cosine = glm::dot(s.normal, wi);
 		if (cosine <= 0.0f) return glm::vec3(0.0f);
 		Ray shadow = {s.position + s.faceNormal * kSurfaceOffset, wi};
-		if (bvh_.occluded(shadow, kRayMin, distance)) return glm::vec3(0.0f);
+		if (occluded(shadow, distance)) return glm::vec3(0.0f);
 		return s.albedo / kPi * light.intensity * cosine / distance2 * (fade * fade);
 	}
 
@@ -461,6 +498,11 @@ private:
 	}
 
 	Bvh bvh_;
+	// Tiled part of the scene: one copy, traced at each offset. Lights repeat with the tiles too
+	// (their ranges must be under half a period, so only the nearest copy of each can reach).
+	Bvh tileBvh_;
+	glm::vec2 tilePeriod_ = glm::vec2(0.0f);
+	std::vector<glm::vec3> tileOffsets_;
 	std::vector<CpuImage> textures_;
 	// lights_[0] is the cap light; the rest are the lamp lights
 	std::vector<PointLight> lights_ = std::vector<PointLight>(1, {glm::vec3(0.0f), glm::vec3(0.0f), 1e30f});
