@@ -12,9 +12,12 @@ out vec2 uv;
 // Matrix for vertex transformation
 uniform mat4 MVP;
 
+// Lowers the sky so its painted skyline meets the ground's horizon
+const vec3 skylineShift = vec3(0.0, 0.5, 0.0);
+
 void main() {
     // Transform vertex
-    gl_Position =  MVP * vec4(vertexPosition, 1);
+    gl_Position =  MVP * vec4(vertexPosition - skylineShift, 1);
     
     // Pass vertex color to the fragment shader
     color = vertexColor;

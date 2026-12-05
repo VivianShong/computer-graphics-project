@@ -34,6 +34,8 @@ static const char *kWindowTitle = "Project";
 static const char *botModelPath = "../project/model/bot/bot.gltf";
 static const char *botVertPath = "../project/shader/bot.vert";
 static const char *botFragPath = "../project/shader/bot.frag";
+static const char *groundVertPath = "../project/shader/ground.vert";
+static const char *groundFragPath = "../project/shader/ground.frag";
 
 static GLuint LoadTextureTileBox(const char *texture_file_path) {
     int w, h, channels;
@@ -249,6 +251,65 @@ struct Skybox {
 	}
 };
 
+// Flat blue surface the character runs on
+struct Ground {
+	GLuint vertexArrayID = 0;
+	GLuint vertexBufferID = 0;
+	GLuint programID = 0;
+	GLint mvpMatrixID = -1;
+	GLint lightPositionID = -1;
+	GLint lightIntensityID = -1;
+
+	void initialize(float height, float halfSize) {
+		// Two triangles, counter-clockwise when seen from above
+		const GLfloat vertices[] = {
+			-halfSize, height, -halfSize,
+			-halfSize, height,  halfSize,
+			 halfSize, height,  halfSize,
+			-halfSize, height, -halfSize,
+			 halfSize, height,  halfSize,
+			 halfSize, height, -halfSize,
+		};
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+		glBindVertexArray(0);
+
+		programID = LoadShadersFromFile(groundVertPath, groundFragPath);
+		if (programID == 0) {
+			std::cerr << "Failed to load ground shaders." << std::endl;
+			return;
+		}
+		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		lightPositionID = glGetUniformLocation(programID, "lightPosition");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+	}
+
+	void render(const glm::mat4 &viewProjection,
+		const glm::vec3 &lightPosition, const glm::vec3 &lightIntensity) {
+		if (programID == 0) {
+			return;
+		}
+		glUseProgram(programID);
+		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &viewProjection[0][0]);
+		glUniform3fv(lightPositionID, 1, &lightPosition[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glBindVertexArray(vertexArrayID);
+		glDrawArrays(GL_TRIANGLES, 0, 6);
+		glBindVertexArray(0);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteProgram(programID);
+	}
+};
+
 
 // Skinned bot is centred at about (0, 32, 0)
 static const glm::vec3 botCentre(0.0f, 32.0f, 0.0f);
@@ -258,7 +319,7 @@ static const glm::vec3 kEyeCenter(0.0f, 80.0f, 250.0f);
 static const glm::vec3 kUp(0.0f, 1.0f, 0.0f);
 static const float kFoV = 45.0f;
 static const float kZNear = 10.0f;
-static const float kZFar = 1500.0f;
+static const float kZFar = 30000.0f;
 
 // Lighting, in front of and above the character
 static const glm::vec3 kLightIntensity(5e6f, 5e6f, 5e6f);
@@ -275,12 +336,17 @@ static double lastWPressTime = -1.0;
 static const float kStartPoseTime = 1.36f;
 static const float kPoseBlendSeconds = 0.4f;
 
+// Ground: large enough that its far edge meets the sky's horizon
+static const float kGroundHalfSize = 2000.0f;
+// Height of the character's soles
+static const float kGroundHeight = 31.0f;
+
 // View angle: the camera stays at kEyeCenter and arrow keys turn where it looks.
 // Yaw 0, pitch 0 = looking horizontally along -z, towards the character.
 static const float cameraStepDegrees = 1.0f;
 static const float maxCameraPitch = 80.0f;   // stop before looking straight down/up
 static float cameraYaw = 0.0f;               // Left/Right
-static float cameraPitch = 0.0f;             // Up/Down
+static float cameraPitch = 10.0f;             // Up/Down
 
 struct Character {
 	// Shader variable IDs
@@ -1059,6 +1125,9 @@ int main(void)
 	const glm::mat4 runningModel = botModel;
 	bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift, 0.0f)) * runningModel;
 
+	Ground ground;
+	ground.initialize(kGroundHeight, kGroundHalfSize);
+
 	glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV),
 		(float)kWindowWidth / kWindowHeight, kZNear, kZFar);
 
@@ -1104,6 +1173,7 @@ int main(void)
 		glm::mat4 viewProjection = projectionMatrix * viewMatrix;
 
 		skybox.render(projectionMatrix, viewMatrix);
+		ground.render(viewProjection, kLightPosition, kLightIntensity);
 		bot.render(viewProjection, kLightPosition, kLightIntensity);
 
 		glfwSwapBuffers(window);
@@ -1111,6 +1181,7 @@ int main(void)
 	}
 
 	bot.cleanup();
+	ground.cleanup();
 	skybox.cleanup();
 	glfwTerminate();
 	return 0;

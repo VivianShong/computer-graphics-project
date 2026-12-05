@@ -11,5 +11,5 @@ void main()
 {
 	// finalColor = color;
 
-	finalColor = color * texture(textureSampler, uv).rgb;
+	finalColor = color * texture(textureSampler, uv).rgb*0.2;
 }
