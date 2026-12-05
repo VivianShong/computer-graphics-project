@@ -134,7 +134,7 @@ struct Skybox {
 		20, 22, 23, 
 	};
 	void initialize() {
-		textureID = LoadTextureTileBox("../Cubemap_Sky_12-512x512.png");
+		textureID = LoadTextureTileBox("../sky_89_2k.png");
 		glBindTexture(GL_TEXTURE_2D, textureID);
 
 		GLint textureWidth = 0;
