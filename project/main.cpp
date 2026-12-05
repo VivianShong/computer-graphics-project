@@ -364,6 +364,16 @@ static const float kLampSpacing = 300.0f;      // distance along the path, alter
 static const float kLampFirstZ = -60.0f;
 static const float kLampOffset = 90.0f;        // distance of the stem from the path centre
 static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +10 degrees
+// Gills: raised white ridges under each cap, running out from the stem
+static const int kGillCount = 30;              // gills at the rim; every other one is shorter
+static const float kGillWidth = 1.0f;          // fraction of the spacing a gill covers
+static const float kGillDepth = 0.05f;         // ridge height, as a fraction of the cap height
+static const float kShortGillStart = 0.45f;    // how far out (0 = stem, 1 = rim) the short gills begin
+static const glm::vec3 kGillColor(1.0f, 1.0f, 1.0f);
+// Underside of the cap: the cap colour pulled towards purple and darkened a little
+static const glm::vec3 kUndersideTint(0.55f, 0.25f, 0.85f);
+static const float kUndersideTintAmount = 0.5f;
+static const float kUndersideShade = 0.8f;
 
 // Procedurally modelled mushrooms: each one is a stem and a cap built as
 // surfaces of revolution, with random size, shape, tilt and colour
@@ -371,7 +381,7 @@ struct Mushrooms {
 	struct Vertex {
 		glm::vec3 position;
 		glm::vec3 normal;
-		glm::vec4 color; 
+		glm::vec4 color;
 	};
 	struct Shape {
 		float stemHeight, stemRadius, capRadius, capHeight, bend, glow;
@@ -387,7 +397,7 @@ struct Mushrooms {
 	GLint lightIntensityID = -1;
 	GLsizei indexCount = 0;
 
-	static const int kSides = 16;
+	static const int kSides = 32;
 
 	// Sweeps a 2D profile (radius, height) around the y axis; points are pushed
 	// sideways by bend * (y / bendHeight)^2 so the stem curves
@@ -410,11 +420,80 @@ struct Mushrooms {
 					glm::normalize(normalTransform * normal), color});
 			}
 		}
-		for (int i = 0; i + 1 < rings; ++i) {
-			for (int j = 0; j < kSides; ++j) {
-				GLuint a = first + i * (kSides + 1) + j, b = a + kSides + 1;
+		addGridIndices(first, rings, kSides + 1, indices);
+	}
+
+	// Two triangles per cell of a rows x cols grid of vertices starting at `first`
+	static void addGridIndices(GLuint first, int rows, int cols, std::vector<GLuint> &indices) {
+		for (int i = 0; i + 1 < rows; ++i) {
+			for (int j = 0; j + 1 < cols; ++j) {
+				GLuint a = first + i * cols + j, b = a + cols;
 				indices.insert(indices.end(), {a, b, b + 1, a, b + 1, a + 1});
 			}
+		}
+	}
+
+	// Adds a rows x cols grid of points, with normals taken from the grid itself
+	static void addGrid(const std::vector<glm::vec3> &points, const std::vector<glm::vec4> &colors, int rows, int cols,
+		const glm::mat4 &transform, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		GLuint first = static_cast<GLuint>(vertices.size());
+		glm::mat3 normalTransform = glm::mat3(transform);
+		for (int i = 0; i < rows; ++i) {
+			for (int j = 0; j < cols; ++j) {
+				glm::vec3 alongRows = points[glm::min(i + 1, rows - 1) * cols + j] - points[glm::max(i - 1, 0) * cols + j];
+				glm::vec3 alongCols = points[i * cols + glm::min(j + 1, cols - 1)] - points[i * cols + glm::max(j - 1, 0)];
+				glm::vec3 normal = glm::normalize(glm::cross(alongRows, alongCols));
+				vertices.push_back({glm::vec3(transform * glm::vec4(points[i * cols + j], 1.0f)),
+					glm::normalize(normalTransform * normal), colors[i * cols + j]});
+			}
+		}
+		addGridIndices(first, rows, cols, indices);
+	}
+
+	static glm::vec3 undersideColor(const Shape &s) {
+		return glm::mix(s.capColor, kUndersideTint, kUndersideTintAmount) * kUndersideShade;
+	}
+
+	// Point on the cap's underside at a radius and angle, raised by `height` along the surface normal
+	static glm::vec3 undersidePoint(const std::vector<glm::vec2> &profile, float radius, float angle, float height) {
+		size_t segment = 0;
+		while (segment + 2 < profile.size() && radius > profile[segment + 1].x) {
+			++segment;
+		}
+		glm::vec2 a = profile[segment], b = profile[segment + 1];
+		glm::vec2 point = glm::mix(a, b, (radius - a.x) / (b.x - a.x));
+		point += glm::normalize(glm::vec2(b.y - a.y, a.x - b.x)) * height;
+		return glm::vec3(cos(angle) * point.x, point.y, sin(angle) * point.x);
+	}
+
+	// Gills: straight ridges from the stem out to the rim. Across a gill there are three
+	// points (edge, raised middle, edge), so it is thick in the middle and thin at the sides;
+	// the middle is white and the edges are the cap colour, so neighbouring gills stay apart.
+	// Every other gill is short, and each one narrows to a point at its inner end.
+	static void addGills(const Shape &s, const std::vector<glm::vec2> &underside, const glm::mat4 &transform,
+		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		const int rows = 6;
+		float inner = underside.front().x, outer = underside.back().x;
+		float halfWidth = glm::pi<float>() / kGillCount * kGillWidth;
+		float depth = kGillDepth * s.capHeight;
+		float lift = 0.01f * s.capHeight;   // keeps the gill edges just off the cap so they don't flicker
+		for (int k = 0; k < kGillCount; ++k) {
+			float start = k % 2 == 0 ? 0.0f : kShortGillStart;
+			float angle = 2.0f * glm::pi<float>() * k / kGillCount;
+			std::vector<glm::vec3> points;
+			std::vector<glm::vec4> colors;
+			for (int i = 0; i < rows; ++i) {
+				float t = float(i) / (rows - 1);
+				float radius = glm::mix(glm::mix(inner, outer, start), outer, t);
+				float taper = glm::min(1.0f, 4.0f * t);
+				for (int j = -1; j <= 1; ++j) {
+					float height = (j == 0 ? depth * taper : 0.0f) + lift;
+					glm::vec3 p = undersidePoint(underside, radius, angle + j * halfWidth * taper, height);
+					points.push_back(p + glm::vec3(s.bend, 0.0f, 0.0f));
+					colors.push_back(glm::vec4(j == 0 ? kGillColor : undersideColor(s), 0.5f * s.glow));
+				}
+			}
+			addGrid(points, colors, rows, 3, transform, vertices, indices);
 		}
 	}
 
@@ -425,16 +504,18 @@ struct Mushrooms {
 		// Stem with a flared base, narrowing towards the cap
 		addLathe({{r * 1.6f, 0.0f}, {r * 1.15f, 0.06f * h}, {r, 0.3f * h}, {r * 0.9f, 0.7f * h}, {r * 0.8f, h}},
 			glm::vec4(s.stemColor, 0.2f), transform, b, h, vertices, indices);
-		// Underside of the cap, from the stem out to the rim
-		addLathe({{r * 0.8f, h}, {R * 0.6f, h - 0.12f * H}, {R, rim}},
-			glm::vec4(s.stemColor * 0.7f, 0.5f * s.glow), transform, b, h, vertices, indices);
+		// Underside of the cap, from the stem out to the rim, with gills on it.
+		// The cap is bent as one piece (bendHeight = rim) so its rings stay lined up.
+		std::vector<glm::vec2> underside = {{r * 0.8f, h}, {R * 0.6f, h - 0.12f * H}, {R, rim}};
+		addLathe(underside, glm::vec4(undersideColor(s), 0.5f * s.glow), transform, b, rim, vertices, indices);
+		addGills(s, underside, transform, vertices, indices);
 		// Bell-shaped cap, from the rim up to the tip
 		std::vector<glm::vec2> bell;
 		for (int i = 0; i <= 10; ++i) {
 			float a = 0.5f * glm::pi<float>() * i / 10.0f;
 			bell.push_back({R * pow(cos(a), 1.4f), rim + 1.3f * H * sin(a)});
 		}
-		addLathe(bell, glm::vec4(s.capColor, s.glow), transform, b, h, vertices, indices);
+		addLathe(bell, glm::vec4(s.capColor, s.glow), transform, b, rim, vertices, indices);
 	}
 
 	static Shape randomShape(std::mt19937 &rng, float size) {
@@ -526,7 +607,7 @@ struct Mushrooms {
 		glEnableVertexAttribArray(1);
 		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, normal));
 		glEnableVertexAttribArray(2);
-		glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, color));
+		glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, color));		
 		glGenBuffers(1, &indexBufferID);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 		glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
