@@ -1,7 +1,7 @@
 #version 330 core
 
 in vec3 worldPosition;
-in vec3 worldNormal; 
+in vec3 worldNormal;
 in vec2 uv;
 
 out vec3 finalColor;
@@ -9,6 +9,14 @@ out vec3 finalColor;
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
 uniform sampler2D textureSampler;
+
+// Lamp mushroom lights; each intensity already includes how much of the lamp the character can
+// see (tested with traced shadow rays). They fade out by lampRange.
+const int kMaxLamps = 8;
+uniform int lampCount;
+uniform vec3 lampPositions[kMaxLamps];
+uniform vec3 lampIntensities[kMaxLamps];
+uniform float lampRange;
 
 const vec3 ambientLight = vec3(0.1, 0.1, 0.1);
 
@@ -26,6 +34,12 @@ void main()
 	float lightDist = dot(lightDir, lightDir);
 	lightDir = normalize(lightDir);
 	vec3 diffuse = lightIntensity * clamp(dot(lightDir, normal), 0.0, 1.0) / lightDist;
+	for (int i = 0; i < lampCount; ++i) {
+		vec3 toLamp = lampPositions[i] - worldPosition;
+		float lampDist = dot(toLamp, toLamp);
+		float fade = max(1.0 - lampDist * lampDist / pow(lampRange, 4.0), 0.0);
+		diffuse += lampIntensities[i] * clamp(dot(normalize(toLamp), normal), 0.0, 1.0) / lampDist * fade * fade;
+	}
 	vec3 v = baseColor * (ambientLight + diffuse);
 
 	// Tone mapping

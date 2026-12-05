@@ -321,6 +321,14 @@ public:
 	// Distance of the traced surfaces along the view direction, for depth testing in OpenGL
 	const std::vector<float> &depth() const { return depth_; }
 
+	// Shadow ray through the traced scene: true if nothing is between the two points
+	bool visible(const glm::vec3 &from, const glm::vec3 &to) const {
+		glm::vec3 toPoint = to - from;
+		float distance = glm::length(toPoint);
+		Ray ray = {from, toPoint / distance};
+		return !bvh_.occluded(ray, kRayMin, distance);
+	}
+
 private:
 	struct Surface {
 		glm::vec3 position, normal, faceNormal, albedo;

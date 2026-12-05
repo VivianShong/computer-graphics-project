@@ -386,6 +386,9 @@ static const float kLampLightRange = 100.0f;
 static const int kLampLightCount = 2;          // lights in each ring
 static const float kLampLightRing = 0.3f;      // ring radius, in cap radii
 static const float kLampLightDrop = 0.4f;      // below the stem top, in cap heights (the rim is at 0.3)
+// OpenGL: lamp light on the character, one light per lamp, shadowed with traced rays
+static const float kCharacterLampRange = 300.0f;
+static const int kMaxCharacterLamps = 8;       // must match kMaxLamps in bot.frag
 // Gills: raised white ridges under each cap, running out from the stem
 static const int kGillCount = 30;              // gills at the rim; every other one is shorter
 static const float kGillWidth = 1.0f;          // fraction of the spacing a gill covers
@@ -720,6 +723,10 @@ struct Character {
 	GLuint lightPositionID;
 	GLuint lightIntensityID;
 	GLuint textureSamplerID;
+	GLuint lampCountID;
+	GLuint lampPositionsID;
+	GLuint lampIntensitiesID;
+	GLuint lampRangeID;
 	GLuint programID;
 	GLuint textureID = 0;
 
@@ -1184,6 +1191,10 @@ struct Character {
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 		jointMatricesID = glGetUniformLocation(programID, "jointMatrices");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
+		lampCountID = glGetUniformLocation(programID, "lampCount");
+		lampPositionsID = glGetUniformLocation(programID, "lampPositions");
+		lampIntensitiesID = glGetUniformLocation(programID, "lampIntensities");
+		lampRangeID = glGetUniformLocation(programID, "lampRange");
 
 		textureID = loadBaseColorTexture(model);
 	}
@@ -1384,6 +1395,18 @@ struct Character {
 		drawModel(primitiveObjects, model);
 	}
 
+	// Lamp lights; each intensity already includes how much of that lamp the character can see
+	void setLamps(const std::vector<glm::vec3> &positions, const std::vector<glm::vec3> &intensities, float range) {
+		int count = std::min(static_cast<int>(std::min(positions.size(), intensities.size())), kMaxCharacterLamps);
+		glUseProgram(programID);
+		glUniform1i(lampCountID, count);
+		if (count > 0) {
+			glUniform3fv(lampPositionsID, count, &positions[0][0]);
+			glUniform3fv(lampIntensitiesID, count, &intensities[0][0]);
+		}
+		glUniform1f(lampRangeID, range);
+	}
+
 	// World position of a joint in the current pose
 	glm::vec3 jointWorldPosition(const std::string &name) const {
 		const tinygltf::Skin &skin = model.skins[0];
@@ -1491,6 +1514,28 @@ static GLFWwindow *createWindow()
 	return window;
 }
 
+// Lamp lights for the OpenGL character: one light per lamp in range, at the centre of its ring,
+// dimmed by the fraction of the ring's lights that shadow rays from `from` reach through the
+// traced ground and mushrooms
+static void characterLamps(const PathTracer &tracer, const std::vector<glm::vec3> &lampLights, const glm::vec3 &from,
+	std::vector<glm::vec3> &positions, std::vector<glm::vec3> &intensities) {
+	positions.clear();
+	intensities.clear();
+	for (size_t first = 0; first + kLampLightCount <= lampLights.size(); first += kLampLightCount) {
+		glm::vec3 centre(0.0f);
+		for (int k = 0; k < kLampLightCount; ++k) centre += lampLights[first + k];
+		centre /= float(kLampLightCount);
+		if (glm::length(centre - from) >= kCharacterLampRange) continue;
+		int visible = 0;
+		for (int k = 0; k < kLampLightCount; ++k) {
+			if (tracer.visible(from, lampLights[first + k])) ++visible;
+		}
+		if (visible == 0) continue;
+		positions.push_back(centre);
+		intensities.push_back(kLampLightIntensity * (float(visible) / kLampLightCount));
+	}
+}
+
 int main(void)
 {
 	if (!glfwInit())
@@ -1573,6 +1618,7 @@ int main(void)
 	display.initialize(displayVertPath, displayFragPath);
 	float tracedYaw = cameraYaw, tracedPitch = cameraPitch;
 	float tracedAspect = 0.0f;
+	std::vector<glm::vec3> lampPositions, lampIntensities;
 
 	// Animation clock: only advances while W is held, so releasing W freezes the pose.
 	float animTime = kStartPoseTime;
@@ -1654,6 +1700,8 @@ int main(void)
 			ground.render(viewProjection, capLight, kLightIntensity);
 			mushrooms.render(viewProjection, capLight, kLightIntensity);
 		}
+		characterLamps(tracer, mushrooms.lampLights, bot.jointWorldPosition("Head"), lampPositions, lampIntensities);
+		bot.setLamps(lampPositions, lampIntensities, kCharacterLampRange);
 		bot.render(viewProjection, capLight, kLightIntensity);
 
 		glfwSwapBuffers(window);
