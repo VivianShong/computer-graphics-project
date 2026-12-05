@@ -17,9 +17,11 @@
 
 // ---------------------------------------------------------------- settings
 
-static const int kTraceWidth = 320;        // traced image size (scaled up to the window)
-static const int kTraceHeight = 240;
+static const int kTraceWidth = 600;        // traced image size (scaled up to the window)
+static const int kTraceHeight = 450;
 static const int kMaxBounces = 1;          // diffuse bounces after the first hit
+static const int kBounceSamples = 8;       // bounce paths averaged per pixel each frame (less noise, slower)
+static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
 static const float kRayMin = 0.01f;        // ignore hits closer than this
 static const float kSurfaceOffset = 0.05f; // new rays start this far off the surface
 static const float kPi = 3.14159265f;
@@ -216,6 +218,12 @@ static float random01(unsigned int &state) {
 	return (state >> 8) * (1.0f / 16777216.0f);
 }
 
+// Limits a colour's brightness, keeping its hue
+static glm::vec3 clampBrightness(const glm::vec3 &c, float maxBrightness) {
+	float brightness = std::max(c.r, std::max(c.g, c.b));
+	return brightness > maxBrightness ? c * (maxBrightness / brightness) : c;
+}
+
 // Diffuse bounce direction around normal n, cosine-weighted (as in smallpt)
 static glm::vec3 cosineSample(const glm::vec3 &n, unsigned int &rng) {
 	float r1 = 2.0f * kPi * random01(rng), r2 = random01(rng), r2s = std::sqrt(r2);
@@ -404,23 +412,31 @@ private:
 		return glm::vec3(0.0f);
 	}
 
-	// At each hit add the point light's direct light, then bounce off in a random diffuse direction
-	glm::vec3 tracePath(Ray ray, unsigned int &rng) const {
-		glm::vec3 radiance(0.0f), throughput(1.0f);
-		bool fromCharacter = false;
-		for (int bounce = 0; bounce <= kMaxBounces; ++bounce) {
-			Surface s;
-			if (!traceClosest(ray, !fromCharacter, s)) {
-				if (bounce == 0) radiance = skyRadiance(ray.direction);   // background seen directly
-				break;
-			}
-			if (!inLightRange(s.position)) break;   // out of the light's reach: no light, no bounce
-			radiance += throughput * directLight(s);
+	// Light reaching surface s after bouncing off other surfaces: a random diffuse path of up to
+	// kMaxBounces bounces, adding the point light's direct light at each surface it reaches
+	glm::vec3 bouncedLight(Surface s, unsigned int &rng) const {
+		glm::vec3 radiance(0.0f), throughput = s.albedo;
+		for (int bounce = 1; bounce <= kMaxBounces; ++bounce) {
+			Ray ray = {s.position + s.faceNormal * kSurfaceOffset, cosineSample(s.normal, rng)};
+			bool fromCharacter = s.onCharacter;
+			if (!traceClosest(ray, !fromCharacter, s) || !inLightRange(s.position)) break;
+			radiance += clampBrightness(throughput * directLight(s), kBounceClamp);
 			throughput *= s.albedo;
-			ray = {s.position + s.faceNormal * kSurfaceOffset, cosineSample(s.normal, rng)};
-			fromCharacter = s.onCharacter;
 		}
 		return radiance;
+	}
+
+	// Direct light at the first hit, plus bounced light averaged over several random paths,
+	// so surfaces lit mostly by bounced light are less noisy
+	glm::vec3 tracePath(Ray ray, unsigned int &rng) const {
+		Surface s;
+		if (!traceClosest(ray, true, s)) return skyRadiance(ray.direction);   // background seen directly
+		if (!inLightRange(s.position)) return glm::vec3(0.0f);                // out of the light's reach
+		glm::vec3 bounced(0.0f);
+		for (int k = 0; k < kBounceSamples; ++k) {
+			bounced += bouncedLight(s, rng);
+		}
+		return directLight(s) + bounced / float(kBounceSamples);
 	}
 
 	void renderRows(const TraceCamera &camera, int firstRow, int rowStep) {
