@@ -23,6 +23,7 @@ static const int kTraceHeight = 600;
 static const int kMaxBounces = 1;          // diffuse bounces after the first hit
 static const int kBounceSamples = 3;       // bounce paths averaged per pixel each frame (less noise, slower)
 static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
+static const float kAmbientLight = 0.1f;   // same global ambient as the OpenGL shaders
 static const float kRayMin = 0.01f;        // ignore hits closer than this
 static const float kSurfaceOffset = 0.05f; // new rays start this far off the surface
 static const float kPi = 3.14159265f;
@@ -422,12 +423,13 @@ private:
 		distance = -1.0f;
 		if (!traceClosest(ray, s)) return glm::vec3(0.0f);
 		distance = glm::length(s.position - ray.origin);
-		if (!inLightRange(s.position)) return glm::vec3(0.0f);                // out of the light's reach
+		glm::vec3 ambient = s.albedo * kAmbientLight;
+		if (!inLightRange(s.position)) return ambient;                        // out of the light's reach
 		glm::vec3 bounced(0.0f);
 		for (int k = 0; k < kBounceSamples; ++k) {
 			bounced += bouncedLight(s, rng);
 		}
-		return directLightAll(s) + bounced / float(kBounceSamples);
+		return ambient + directLightAll(s) + bounced / float(kBounceSamples);
 	}
 
 	void renderRows(const TraceCamera &camera, int firstRow, int rowStep) {
