@@ -20,7 +20,9 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <cstddef>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,8 @@ static const char *botVertPath = "../project/shader/bot.vert";
 static const char *botFragPath = "../project/shader/bot.frag";
 static const char *groundVertPath = "../project/shader/ground.vert";
 static const char *groundFragPath = "../project/shader/ground.frag";
+static const char *mushroomVertPath = "../project/shader/mushroom.vert";
+static const char *mushroomFragPath = "../project/shader/mushroom.frag";
 
 static GLuint LoadTextureTileBox(const char *texture_file_path) {
     int w, h, channels;
@@ -347,6 +351,218 @@ static const float cameraStepDegrees = 1.0f;
 static const float maxCameraPitch = 80.0f;   // stop before looking straight down/up
 static float cameraYaw = 0.0f;               // Left/Right
 static float cameraPitch = 10.0f;             // Up/Down
+
+// Mushrooms beside the path (the path runs from the character towards -z)
+static const unsigned int kMushroomSeed = 7;
+static const float kPathHalfWidth = 45.0f;     // clear strip the character runs along
+static const float kMushroomSpread = 300.0f;   // how far out from the path they grow
+static const float kPathStartZ = 100.0f;
+static const float kPathEndZ = -1800.0f;
+static const float kClusterSpacing = 70.0f;    // average distance between clusters on one side
+// Tall lamp mushrooms with glowing cyan caps
+static const float kLampSpacing = 300.0f;      // distance along the path, alternating sides
+static const float kLampFirstZ = -60.0f;
+static const float kLampOffset = 90.0f;        // distance of the stem from the path centre
+static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +10 degrees
+
+// Procedurally modelled mushrooms: each one is a stem and a cap built as
+// surfaces of revolution, with random size, shape, tilt and colour
+struct Mushrooms {
+	struct Vertex {
+		glm::vec3 position;
+		glm::vec3 normal;
+		glm::vec4 color; 
+	};
+	struct Shape {
+		float stemHeight, stemRadius, capRadius, capHeight, bend, glow;
+		glm::vec3 capColor, stemColor;
+	};
+
+	GLuint vertexArrayID = 0;
+	GLuint vertexBufferID = 0;
+	GLuint indexBufferID = 0;
+	GLuint programID = 0;
+	GLint mvpMatrixID = -1;
+	GLint lightPositionID = -1;
+	GLint lightIntensityID = -1;
+	GLsizei indexCount = 0;
+
+	static const int kSides = 16;
+
+	// Sweeps a 2D profile (radius, height) around the y axis; points are pushed
+	// sideways by bend * (y / bendHeight)^2 so the stem curves
+	static void addLathe(const std::vector<glm::vec2> &profile, const glm::vec4 &color,
+		const glm::mat4 &transform, float bend, float bendHeight,
+		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		GLuint first = static_cast<GLuint>(vertices.size());
+		glm::mat3 normalTransform = glm::mat3(transform);
+		int rings = static_cast<int>(profile.size());
+		for (int i = 0; i < rings; ++i) {
+			glm::vec2 tangent = profile[glm::min(i + 1, rings - 1)] - profile[glm::max(i - 1, 0)];
+			glm::vec2 profileNormal = glm::normalize(glm::vec2(tangent.y, -tangent.x));
+			for (int j = 0; j <= kSides; ++j) {
+				float angle = 2.0f * glm::pi<float>() * j / kSides;
+				glm::vec3 radial(cos(angle), 0.0f, sin(angle));
+				float t = glm::min(profile[i].y / bendHeight, 1.0f);
+				glm::vec3 position = radial * profile[i].x + glm::vec3(bend * t * t, profile[i].y, 0.0f);
+				glm::vec3 normal = radial * profileNormal.x + glm::vec3(0.0f, profileNormal.y, 0.0f);
+				vertices.push_back({glm::vec3(transform * glm::vec4(position, 1.0f)),
+					glm::normalize(normalTransform * normal), color});
+			}
+		}
+		for (int i = 0; i + 1 < rings; ++i) {
+			for (int j = 0; j < kSides; ++j) {
+				GLuint a = first + i * (kSides + 1) + j, b = a + kSides + 1;
+				indices.insert(indices.end(), {a, b, b + 1, a, b + 1, a + 1});
+			}
+		}
+	}
+
+	static void addMushroom(const Shape &s, const glm::mat4 &transform,
+		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		float h = s.stemHeight, r = s.stemRadius, R = s.capRadius, H = s.capHeight, b = s.bend;
+		float rim = h - 0.3f * H;
+		// Stem with a flared base, narrowing towards the cap
+		addLathe({{r * 1.6f, 0.0f}, {r * 1.15f, 0.06f * h}, {r, 0.3f * h}, {r * 0.9f, 0.7f * h}, {r * 0.8f, h}},
+			glm::vec4(s.stemColor, 0.2f), transform, b, h, vertices, indices);
+		// Underside of the cap, from the stem out to the rim
+		addLathe({{r * 0.8f, h}, {R * 0.6f, h - 0.12f * H}, {R, rim}},
+			glm::vec4(s.stemColor * 0.7f, 0.5f * s.glow), transform, b, h, vertices, indices);
+		// Bell-shaped cap, from the rim up to the tip
+		std::vector<glm::vec2> bell;
+		for (int i = 0; i <= 10; ++i) {
+			float a = 0.5f * glm::pi<float>() * i / 10.0f;
+			bell.push_back({R * pow(cos(a), 1.4f), rim + 1.3f * H * sin(a)});
+		}
+		addLathe(bell, glm::vec4(s.capColor, s.glow), transform, b, h, vertices, indices);
+	}
+
+	static Shape randomShape(std::mt19937 &rng, float size) {
+		std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+		Shape s;
+		s.stemHeight = size * (0.7f + 0.6f * unit(rng));
+		s.stemRadius = size * (0.035f + 0.03f * unit(rng));
+		s.capRadius = size * (0.25f + 0.2f * unit(rng));
+		s.capHeight = s.capRadius * (0.6f + 0.6f * unit(rng));
+		s.bend = s.stemHeight * (unit(rng) - 0.5f) * 0.4f;
+		// Teal to blue to violet caps, pale stems
+		glm::vec3 teal(0.25f, 0.85f, 0.8f), violet(0.55f, 0.35f, 0.9f);
+		s.capColor = glm::mix(teal, violet, unit(rng) * unit(rng));
+		s.stemColor = glm::mix(glm::vec3(0.75f, 0.8f, 0.95f), s.capColor, 0.3f);
+		s.glow = 1.0f;
+		return s;
+	}
+
+	// Lamp mushrooms, about twice the character's height, with bright cyan caps
+	static Shape lampShape(std::mt19937 &rng) {
+		std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+		Shape s;
+		s.stemHeight = 150.0f + 40.0f * unit(rng);
+		s.stemRadius = 5.0f + 1.5f * unit(rng);
+		s.capRadius = 45.0f + 10.0f * unit(rng);
+		s.capHeight = s.capRadius * 0.8f;
+		s.bend = 0.0f;
+		s.capColor = glm::vec3(0.3f, 1.0f, 0.95f);
+		s.stemColor = glm::vec3(0.7f, 0.85f, 0.95f);
+		s.glow = 5.0f;
+		return s;
+	}
+
+	// Lamps along the path, alternating sides, each leaning at a random angle
+	static void buildLamps(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		std::mt19937 rng(kMushroomSeed + 1);
+		std::uniform_real_distribution<float> lean(-kLampLeanDegrees, kLampLeanDegrees);
+		float side = -1.0f;
+		for (float z = kLampFirstZ; z > kPathEndZ; z -= kLampSpacing) {
+			Shape s = lampShape(rng);
+			glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(side * kLampOffset, groundHeight, z));
+			transform = glm::rotate(transform, glm::radians(lean(rng)), glm::vec3(0.0f, 0.0f, 1.0f));
+			addMushroom(s, transform, vertices, indices);
+			side = -side;
+		}
+	}
+
+	// Clusters of mushrooms on both sides of the path
+	static void buildScene(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		std::mt19937 rng(kMushroomSeed);
+		std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+		for (float side : {-1.0f, 1.0f}) {
+			for (float z = kPathStartZ; z > kPathEndZ; z -= kClusterSpacing * (0.5f + unit(rng))) {
+				float out = kPathHalfWidth + kMushroomSpread * unit(rng) * unit(rng);
+				glm::vec2 centre(side * out, z);
+				// Mushrooms further from the path can grow bigger
+				float clusterSize = 15.0f + 50.0f * unit(rng) * (out / (kPathHalfWidth + kMushroomSpread));
+				int count = 1 + static_cast<int>(unit(rng) * 5.0f);
+				for (int k = 0; k < count; ++k) {
+					float size = clusterSize * (0.4f + 0.8f * unit(rng));
+					float angle = 2.0f * glm::pi<float>() * unit(rng);
+					glm::vec2 offset = glm::vec2(cos(angle), sin(angle)) * clusterSize * 0.8f * unit(rng);
+					glm::vec2 p = centre + offset;
+					p.x = side * glm::max(side * p.x, kPathHalfWidth);
+					float tilt = glm::radians(12.0f) * unit(rng);
+					glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(p.x, groundHeight, p.y));
+					transform = glm::rotate(transform, tilt, glm::vec3(cos(angle), 0.0f, sin(angle)));
+					transform = glm::rotate(transform, angle, glm::vec3(0.0f, 1.0f, 0.0f));
+					addMushroom(randomShape(rng, size), transform, vertices, indices);
+				}
+			}
+		}
+	}
+
+	void initialize(float groundHeight) {
+		std::vector<Vertex> vertices;
+		std::vector<GLuint> indices;
+		buildScene(groundHeight, vertices, indices);
+		buildLamps(groundHeight, vertices, indices);
+		indexCount = static_cast<GLsizei>(indices.size());
+
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(Vertex), vertices.data(), GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, position));
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, normal));
+		glEnableVertexAttribArray(2);
+		glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, color));
+		glGenBuffers(1, &indexBufferID);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
+		glBindVertexArray(0);
+
+		programID = LoadShadersFromFile(mushroomVertPath, mushroomFragPath);
+		if (programID == 0) {
+			std::cerr << "Failed to load mushroom shaders." << std::endl;
+			return;
+		}
+		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+		lightPositionID = glGetUniformLocation(programID, "lightPosition");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+	}
+
+	void render(const glm::mat4 &viewProjection,
+		const glm::vec3 &lightPosition, const glm::vec3 &lightIntensity) {
+		if (programID == 0) {
+			return;
+		}
+		glUseProgram(programID);
+		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &viewProjection[0][0]);
+		glUniform3fv(lightPositionID, 1, &lightPosition[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glBindVertexArray(vertexArrayID);
+		glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
+		glBindVertexArray(0);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteBuffers(1, &indexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteProgram(programID);
+	}
+};
 
 struct Character {
 	// Shader variable IDs
@@ -1128,6 +1344,9 @@ int main(void)
 	Ground ground;
 	ground.initialize(kGroundHeight, kGroundHalfSize);
 
+	Mushrooms mushrooms;
+	mushrooms.initialize(kGroundHeight);
+
 	glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV),
 		(float)kWindowWidth / kWindowHeight, kZNear, kZFar);
 
@@ -1174,6 +1393,7 @@ int main(void)
 
 		skybox.render(projectionMatrix, viewMatrix);
 		ground.render(viewProjection, kLightPosition, kLightIntensity);
+		mushrooms.render(viewProjection, kLightPosition, kLightIntensity);
 		bot.render(viewProjection, kLightPosition, kLightIntensity);
 
 		glfwSwapBuffers(window);
@@ -1182,6 +1402,7 @@ int main(void)
 
 	bot.cleanup();
 	ground.cleanup();
+	mushrooms.cleanup();
 	skybox.cleanup();
 	glfwTerminate();
 	return 0;
