@@ -1641,6 +1641,10 @@ int main(void)
 	float standingWeight = 1.0f;
 	double lastTime = glfwGetTime();
 
+	// Frame rate shown in the window title, averaged over about a second (as in Lab 4)
+	double fpsTimer = lastTime;
+	int fpsFrames = 0;
+
 	while (!glfwWindowShouldClose(window))
 	{
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1687,6 +1691,15 @@ int main(void)
 		display.draw(tracer.image(), kTraceWidth, kTraceHeight);
 
 		glfwSwapBuffers(window);
+
+		++fpsFrames;
+		if (now - fpsTimer >= 1.0) {
+			float fps = float(fpsFrames / (now - fpsTimer));
+			std::string title = std::string(kWindowTitle) + " | " + std::to_string(int(fps + 0.5f)) + " FPS";
+			glfwSetWindowTitle(window, title.c_str());
+			fpsTimer = now;
+			fpsFrames = 0;
+		}
 		glfwPollEvents();
 	}
 
