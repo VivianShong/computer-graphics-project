@@ -337,6 +337,8 @@ static const float kZFar = 30000.0f;
 static const glm::vec3 kLightIntensity(3e4f, 3e4f, 3e4f);
 static const glm::vec3 kCapLightOffset(0.0f, 10.0f, 0.0f);   // from the Head joint up into the cap
 static const float kLightRange = 100.0f;   // path tracer: the light fades out by this distance
+static const glm::vec3 kSkylineShift(0.0f, 0.5f, 0.0f);   // must match skylineShift in box.vert
+static const float kSkyBrightness = 0.4f;                  // must match box.frag
 static const float kCapLightClearance = 30.0f;   // path tracer: the head and cap around the light cast no shadow from it
 
 // Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
@@ -1590,7 +1592,9 @@ static RtTriangle plainTriangle(const glm::vec3 &p0, const glm::vec3 &p1, const 
 static std::vector<RtTriangle> groundTriangles() {
 	float h = kGroundHalfSize + kTileSize, y = kGroundHeight;
 	glm::vec3 a(-h, y, -h), b(-h, y, h), c(h, y, h), d(h, y, -h), up(0.0f, 1.0f, 0.0f);
-	return {plainTriangle(a, b, c, up, kGroundColor), plainTriangle(a, c, d, up, kGroundColor)};
+	std::vector<RtTriangle> triangles = {plainTriangle(a, b, c, up, kGroundColor), plainTriangle(a, c, d, up, kGroundColor)};
+	for (RtTriangle &t : triangles) t.water = true;
+	return triangles;
 }
 
 // Mushrooms: textured parts (caps) use `texture`, the rest their vertex colour
@@ -1607,6 +1611,23 @@ static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::v
 		t.texture = a.uv.x >= 0.0f ? texture : -1;
 		triangles.push_back(t);
 	}
+}
+
+// The six faces of the sky cube, read from the skybox's own vertices and texture coordinates
+static std::vector<SkyFace> skyFaces(const Skybox &skybox) {
+	std::vector<SkyFace> faces;
+	for (int f = 0; f < 6; ++f) {
+		glm::vec3 corner[4];
+		glm::vec2 uv[4];
+		for (int k = 0; k < 4; ++k) {
+			const GLfloat *p = &skybox.vertex_buffer_data[(f * 4 + k) * 3];
+			const GLfloat *t = &skybox.uv_buffer_data[(f * 4 + k) * 2];
+			corner[k] = glm::vec3(p[0], p[1], p[2]);
+			uv[k] = glm::vec2(t[0], t[1]);
+		}
+		faces.push_back({corner[0], corner[1] - corner[0], corner[3] - corner[0], uv[0], uv[1] - uv[0], uv[3] - uv[0]});
+	}
+	return faces;
 }
 
 // A glTF image (already decoded by tinygltf) as a path tracer texture
@@ -1778,6 +1799,10 @@ int main(void)
 	textures[0].load(mushroomTexturePath);
 	textures[1] = imageFromGltf(bot.model.images[0]);
 	tracer.setTextures(textures);
+	// The sky, for reflections in the water (same shift and brightness as box.vert / box.frag)
+	CpuImage skyImage;
+	skyImage.load(skyTexturePath);
+	tracer.setSky(skyImage, skyFaces(skybox), kSkylineShift, kSkyBrightness);
 	glm::vec3 capLight = bot.jointWorldPosition("Head") + kCapLightOffset;
 	tracer.setLight(capLight, kLightIntensity, kLightRange);
 	// The mushrooms (and their lamp lights) repeat on a grid of tiles. The traced scene stays put;
@@ -1898,6 +1923,7 @@ int main(void)
 				tracer.setCharacter(bot.tracedTriangles(worldToScene, 1), kCapLightClearance);
 				characterMoved = false;
 			}
+			tracer.setSkyRotation(glm::mat3(sceneToWorld));
 			tracer.renderFrame(camera);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		} else {

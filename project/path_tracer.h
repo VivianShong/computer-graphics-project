@@ -1,5 +1,6 @@
-// Minimal CPU path tracer, all in one file (in the spirit of smallpt). It renders the ground and
-// the mushrooms, lit by point lights (inside the character's cap and under the lamp mushrooms)
+// Minimal CPU path tracer, all in one file (in the spirit of smallpt). It renders the ground (calm
+// water, a mirror) and the mushrooms, lit by point lights (inside the character's cap and under
+// the lamp mushrooms)
 // OpenGL draws the sky and the character, blended with this image using its coverage and depth. 
 // Samples accumulate until reset() is called.
 // Only main.cpp includes this file, after tiny_gltf.h (which provides stb_image).
@@ -24,6 +25,8 @@ static const int kMaxBounces = 1;          // diffuse bounces after the first hi
 static const int kBounceSamples = 3;       // bounce paths averaged per pixel each frame (less noise, slower)
 static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
 static const float kAmbientLight = 0.1f;   // same global ambient as the OpenGL shaders
+static const float kWaterReflectance = 0.5f;   // water's reflection looking straight down (real water: 0.02),
+                                               // rising to 1 at grazing angles (Fresnel)
 static const float kRayMin = 0.01f;        // ignore hits closer than this
 static const float kSurfaceOffset = 0.05f; // new rays start this far off the surface
 static const float kPi = 3.14159265f;
@@ -36,6 +39,7 @@ struct RtTriangle {
 	glm::vec2 t0, t1, t2;
 	glm::vec3 color;   // linear albedo, used when there is no texture
 	int texture;       // index into the path tracer's textures, -1 = none
+	bool water = false;   // calm water: a mirror over its own colour
 };
 
 struct Ray {
@@ -296,6 +300,12 @@ struct CpuImage {
 	}
 };
 
+// One face of the sky cube: a corner, its two edges, and the matching texture coordinates
+struct SkyFace {
+	glm::vec3 corner, edgeU, edgeV;
+	glm::vec2 uvCorner, uvEdgeU, uvEdgeV;
+};
+
 struct TraceCamera {
 	glm::vec3 position, forward, up;
 	float fovYDegrees, aspect;
@@ -340,6 +350,18 @@ public:
 	// Fixed lights (under the lamp mushrooms' caps), all with the same intensity and range
 	// The character, for shadows only (camera rays don't see it; OpenGL draws it). Shadow rays to
 	// the cap light ignore it for their last capLightClearance, as that light is inside its cap.
+	// The sky, only seen in reflections (OpenGL draws the sky seen directly): the skybox image and
+	// faces, the shift box.vert lowers it by, and box.frag's brightness
+	void setSky(CpuImage image, std::vector<SkyFace> faces, glm::vec3 shift, float brightness) {
+		sky_ = std::move(image);
+		skyFaces_ = std::move(faces);
+		skyShift_ = shift;
+		skyBrightness_ = brightness;
+	}
+	// Turns directions in the traced scene into the world the OpenGL sky is drawn in (the scene
+	// turns with the character, the sky doesn't)
+	void setSkyRotation(const glm::mat3 &sceneToWorld) { skyRotation_ = sceneToWorld; }
+
 	// Only the first call builds the tree; later poses just refit it.
 	void setCharacter(std::vector<RtTriangle> triangles, float capLightClearance) {
 		if (characterBvh_.size() == triangles.size()) {
@@ -396,9 +418,12 @@ public:
 private:
 	struct Surface {
 		glm::vec3 position, normal, faceNormal, albedo;
+		bool water = false;
+		bool character = false;
 	};
 
-	bool traceClosest(const Ray &ray, Surface &surface) const {
+	// includeCharacter: only reflections see the character (OpenGL draws it everywhere else)
+	bool traceClosest(const Ray &ray, Surface &surface, bool includeCharacter = false) const {
 		TriangleHit best;
 		best.t = 1e30f;
 		const Bvh *hitBvh = nullptr;
@@ -407,6 +432,7 @@ private:
 			Ray local = {ray.origin - offset, ray.direction};
 			if (tileBvh_.intersect(local, kRayMin, best)) hitBvh = &tileBvh_;
 		}
+		if (includeCharacter && characterHit(ray, best.t, best)) hitBvh = &characterBvh_;
 		if (hitBvh == nullptr) return false;
 		const RtTriangle &tri = hitBvh->triangle(best.triangle);
 		float w = 1.0f - best.u - best.v;
@@ -418,6 +444,9 @@ private:
 		if (!(glm::dot(surface.normal, surface.faceNormal) > 0.0f)) surface.normal = surface.faceNormal;
 		glm::vec2 uv = tri.t0 * w + tri.t1 * best.u + tri.t2 * best.v;
 		surface.albedo = tri.texture >= 0 ? glm::vec3(textures_[tri.texture].sample(uv)) : tri.color;
+		surface.water = tri.water;
+		surface.character = hitBvh == &characterBvh_;
+		if (surface.character) surface.normal = surface.faceNormal;   // its traced copy has no normals
 		return true;
 	}
 
@@ -431,9 +460,9 @@ private:
 		return false;
 	}
 
-	// Does the character block the ray before maxT? See-through texels (alpha < 0.5, discarded by
-	// bot.frag too) let the ray pass, so it keeps looking behind them.
-	bool characterBlocks(const Ray &ray, float maxT) const {
+	// Closest opaque hit on the character before maxT. See-through texels (alpha < 0.5, discarded
+	// by bot.frag too) let the ray pass, so it keeps looking behind them.
+	bool characterHit(const Ray &ray, float maxT, TriangleHit &result) const {
 		float tMin = kRayMin;
 		for (int tries = 0; tries < 8 && tMin < maxT; ++tries) {
 			TriangleHit hit;
@@ -441,10 +470,70 @@ private:
 			if (!characterBvh_.intersect(ray, tMin, hit)) return false;
 			const RtTriangle &tri = characterBvh_.triangle(hit.triangle);
 			glm::vec2 uv = tri.t0 * (1.0f - hit.u - hit.v) + tri.t1 * hit.u + tri.t2 * hit.v;
-			if (tri.texture < 0 || textures_[tri.texture].sample(uv).a >= 0.5f) return true;
+			if (tri.texture < 0 || textures_[tri.texture].sample(uv).a >= 0.5f) {
+				result = hit;
+				return true;
+			}
 			tMin = hit.t + 1e-3f;
 		}
 		return false;
+	}
+
+	bool characterBlocks(const Ray &ray, float maxT) const {
+		TriangleHit hit;
+		return characterHit(ray, maxT, hit);
+	}
+
+	// The sky in direction d (scene space), as light that the display shows exactly as OpenGL
+	// shows the sky: box.frag outputs brightness x texel with no tone mapping, so undo display.frag's
+	glm::vec3 skyRadiance(const glm::vec3 &d) const {
+		glm::vec3 dir = skyRotation_ * d;
+		float exit = 1e30f;
+		for (int axis = 0; axis < 3; ++axis) {
+			if (std::fabs(dir[axis]) < 1e-6f) continue;
+			exit = std::min(exit, ((dir[axis] > 0.0f ? 1.0f : -1.0f) - skyShift_[axis]) / dir[axis]);
+		}
+		glm::vec3 p = dir * exit + skyShift_;
+		for (const SkyFace &face : skyFaces_) {
+			glm::vec3 rel = p - face.corner;
+			if (std::fabs(glm::dot(rel, glm::normalize(glm::cross(face.edgeU, face.edgeV)))) > 1e-3f) continue;
+			float a = glm::dot(rel, face.edgeU) / glm::dot(face.edgeU, face.edgeU);
+			float b = glm::dot(rel, face.edgeV) / glm::dot(face.edgeV, face.edgeV);
+			glm::vec3 shown = glm::vec3(sky_.sample(face.uvCorner + face.uvEdgeU * a + face.uvEdgeV * b)) *
+				std::pow(skyBrightness_, 2.2f);                      // linear value of brightness x texel
+			return shown / glm::max(glm::vec3(1.0f) - shown, glm::vec3(1e-3f));   // undo v / (1 + v)
+		}
+		return glm::vec3(0.0f);
+	}
+
+	// Calm water: a mirror, mixed by Fresnel (Schlick) with its own colour lit directly
+	glm::vec3 waterColor(const Ray &ray, const Surface &s) const {
+		glm::vec3 body = s.albedo * kAmbientLight + directLightAll(s);
+		float cosine = std::max(-glm::dot(ray.direction, s.normal), 0.0f);
+		float fresnel = kWaterReflectance + (1.0f - kWaterReflectance) * std::pow(1.0f - cosine, 5.0f);
+		Ray reflected = {s.position + s.faceNormal * kSurfaceOffset, glm::reflect(ray.direction, s.normal)};
+		return glm::mix(body, reflectedColor(reflected), fresnel);
+	}
+
+	// What a reflection shows: the sky, the character, or a surface with direct light only
+	glm::vec3 reflectedColor(const Ray &ray) const {
+		Surface hit;
+		if (!traceClosest(ray, hit, true)) return skyRadiance(ray.direction);
+		if (hit.character) return characterColor(hit);
+		return hit.albedo * kAmbientLight + directLightAll(hit);
+	}
+
+	// The character shaded as bot.frag does: ambient plus each light, unshadowed and not divided by pi
+	glm::vec3 characterColor(const Surface &s) const {
+		glm::vec3 light(kAmbientLight);
+		for (const PointLight &l : lights_) {
+			glm::vec3 toLight = nearestCopy(l.position, s.position) - s.position;
+			float distance2 = std::max(glm::dot(toLight, toLight), 1.0f);
+			float fade = 1.0f - distance2 * distance2 / (l.range * l.range * l.range * l.range);
+			if (fade <= 0.0f) continue;
+			light += l.intensity * std::max(glm::dot(s.normal, glm::normalize(toLight)), 0.0f) / distance2 * (fade * fade);
+		}
+		return s.albedo * light;
 	}
 
 	bool inLightRange(const glm::vec3 &position) const {
@@ -529,6 +618,7 @@ private:
 		distance = -1.0f;
 		if (!traceClosest(ray, s)) return glm::vec3(0.0f);
 		distance = glm::length(s.position - ray.origin);
+		if (s.water) return waterColor(ray, s);                               // no bounces: the reflection is enough
 		glm::vec3 ambient = s.albedo * kAmbientLight;
 		if (!inLightRange(s.position)) return ambient;                        // out of the light's reach
 		glm::vec3 bounced(0.0f);
@@ -563,6 +653,11 @@ private:
 	// (their ranges must be under half a period, so only the nearest copy of each can reach).
 	Bvh tileBvh_;
 	Bvh characterBvh_;
+	CpuImage sky_;
+	std::vector<SkyFace> skyFaces_;
+	glm::vec3 skyShift_ = glm::vec3(0.0f);
+	float skyBrightness_ = 1.0f;
+	glm::mat3 skyRotation_ = glm::mat3(1.0f);
 	float capLightClearance_ = 0.0f;
 	glm::vec2 tilePeriod_ = glm::vec2(0.0f);
 	std::vector<glm::vec3> tileOffsets_;
