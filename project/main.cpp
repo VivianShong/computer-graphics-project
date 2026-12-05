@@ -336,7 +336,8 @@ static const float kZFar = 30000.0f;
 // Lighting: a point light inside the character's cap (it follows the Head joint)
 static const glm::vec3 kLightIntensity(3e4f, 3e4f, 3e4f);
 static const glm::vec3 kCapLightOffset(0.0f, 10.0f, 0.0f);   // from the Head joint up into the cap
-static const float kLightRange = 300.0f;   // path tracer: the light fades out by this distance
+static const float kLightRange = 100.0f;   // path tracer: the light fades out by this distance
+static const float kCapLightClearance = 30.0f;   // path tracer: the head and cap around the light cast no shadow from it
 
 // Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
 static const float normalRunSpeed = 2.5f;
@@ -397,8 +398,8 @@ static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +1
 // Path tracer: lights under the centre of each lamp's cap, in a small ring around the stem
 // (a light on the stem's axis would be inside the stem and blocked by it)
 static const glm::vec3 kLampLightIntensity = glm::vec3(0.3f, 1.0f, 0.95f) * 4e4f;   // per lamp, shared by its ring
-static const float kLampLightRange = 100.0f;
-static const int kLampLightCount = 2;          // lights in each ring
+static const float kLampLightRange = 200.0f;
+static const int kLampLightCount = 1;          // lights in each ring
 static const float kLampLightRing = 0.3f;      // ring radius, in cap radii
 static const float kLampLightDrop = 0.4f;      // below the stem top, in cap heights (the rim is at 0.3)
 // OpenGL: lamp light on the character, one light per lamp, shadowed with traced rays
@@ -1478,6 +1479,78 @@ struct Character {
 		glUniform1f(lampRangeID, range);
 	}
 
+	// Mesh data read once from the glTF, for skinning on the CPU (path tracer shadows)
+	struct TraceMesh {
+		std::vector<glm::vec4> positions, uvs, joints, weights;
+		std::vector<unsigned int> indices;
+	};
+	TraceMesh traceMesh;
+
+	// Element i of an accessor as a vec4 (float, unsigned byte, short or int components)
+	glm::vec4 readElement(const tinygltf::Accessor &accessor, size_t i) const {
+		const tinygltf::BufferView &view = model.bufferViews[accessor.bufferView];
+		const unsigned char *data = model.buffers[view.buffer].data.data() + view.byteOffset +
+			accessor.byteOffset + i * accessor.ByteStride(view);
+		glm::vec4 value(0.0f, 0.0f, 0.0f, 1.0f);
+		for (int c = 0; c < tinygltf::GetNumComponentsInType(accessor.type); ++c) {
+			switch (accessor.componentType) {
+			case TINYGLTF_COMPONENT_TYPE_FLOAT: value[c] = reinterpret_cast<const float *>(data)[c]; break;
+			case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE: value[c] = data[c] / (accessor.normalized ? 255.0f : 1.0f); break;
+			case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT: value[c] = reinterpret_cast<const uint16_t *>(data)[c] / (accessor.normalized ? 65535.0f : 1.0f); break;
+			default: value[c] = static_cast<float>(reinterpret_cast<const uint32_t *>(data)[c]); break;
+			}
+		}
+		return value;
+	}
+
+	void loadTraceMesh() {
+		for (const tinygltf::Primitive &primitive : model.meshes[0].primitives) {
+			unsigned int first = static_cast<unsigned int>(traceMesh.positions.size());
+			const tinygltf::Accessor &positions = model.accessors[primitive.attributes.at("POSITION")];
+			for (size_t v = 0; v < positions.count; ++v) {
+				traceMesh.positions.push_back(readElement(positions, v));
+				traceMesh.uvs.push_back(readElement(model.accessors[primitive.attributes.at("TEXCOORD_0")], v));
+				traceMesh.joints.push_back(readElement(model.accessors[primitive.attributes.at("JOINTS_0")], v));
+				traceMesh.weights.push_back(readElement(model.accessors[primitive.attributes.at("WEIGHTS_0")], v));
+			}
+			const tinygltf::Accessor &indices = model.accessors[primitive.indices];
+			for (size_t i = 0; i < indices.count; ++i) {
+				traceMesh.indices.push_back(first + static_cast<unsigned int>(readElement(indices, i).x));
+			}
+		}
+	}
+
+	// The character in its current pose as triangles for the path tracer's shadow rays, moved by
+	// `transform` after the model matrix (same skinning as bot.vert). Shadow rays don't use
+	// normals, so they are left out.
+	std::vector<RtTriangle> tracedTriangles(const glm::mat4 &transform, int texture) {
+		if (traceMesh.positions.empty()) {
+			loadTraceMesh();
+		}
+		const std::vector<glm::mat4> &jointMatrices = skinObjects[0].jointMatrices;
+		glm::mat4 toTarget = transform * modelMatrix;
+		std::vector<glm::vec3> positions(traceMesh.positions.size());
+		for (size_t v = 0; v < positions.size(); ++v) {
+			glm::mat4 skin(0.0f);
+			for (int k = 0; k < 4; ++k) {
+				skin += traceMesh.weights[v][k] * jointMatrices[static_cast<int>(traceMesh.joints[v][k])];
+			}
+			positions[v] = glm::vec3(toTarget * skin * glm::vec4(glm::vec3(traceMesh.positions[v]), 1.0f));
+		}
+		std::vector<RtTriangle> triangles;
+		for (size_t i = 0; i + 2 < traceMesh.indices.size(); i += 3) {
+			unsigned int a = traceMesh.indices[i], b = traceMesh.indices[i + 1], c = traceMesh.indices[i + 2];
+			RtTriangle t;
+			t.p0 = positions[a]; t.p1 = positions[b]; t.p2 = positions[c];
+			t.n0 = t.n1 = t.n2 = glm::vec3(0.0f, 1.0f, 0.0f);
+			t.t0 = glm::vec2(traceMesh.uvs[a]); t.t1 = glm::vec2(traceMesh.uvs[b]); t.t2 = glm::vec2(traceMesh.uvs[c]);
+			t.color = glm::vec3(0.0f);
+			t.texture = texture;
+			triangles.push_back(t);
+		}
+		return triangles;
+	}
+
 	// World position of a joint in the current pose
 	glm::vec3 jointWorldPosition(const std::string &name) const {
 		const tinygltf::Skin &skin = model.skins[0];
@@ -1534,6 +1607,16 @@ static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::v
 		t.texture = a.uv.x >= 0.0f ? texture : -1;
 		triangles.push_back(t);
 	}
+}
+
+// A glTF image (already decoded by tinygltf) as a path tracer texture
+static CpuImage imageFromGltf(const tinygltf::Image &image) {
+	CpuImage result;
+	result.width = image.width;
+	result.height = image.height;
+	result.channels = image.component;
+	result.pixels = image.image;
+	return result;
 }
 
 static void key_callback(GLFWwindow *window, int key, int scancode, int action, int mode)
@@ -1690,8 +1773,10 @@ int main(void)
 	// The ground and mushrooms are path traced on the CPU (texture 0 = mushrooms); OpenGL draws
 	// the sky behind them and the character on top
 	PathTracer tracer;
-	std::vector<CpuImage> textures(1);
+	// Texture 0 = mushrooms, 1 = the character (its alpha decides where it casts shadows)
+	std::vector<CpuImage> textures(2);
 	textures[0].load(mushroomTexturePath);
+	textures[1] = imageFromGltf(bot.model.images[0]);
 	tracer.setTextures(textures);
 	glm::vec3 capLight = bot.jointWorldPosition("Head") + kCapLightOffset;
 	tracer.setLight(capLight, kLightIntensity, kLightRange);
@@ -1712,6 +1797,7 @@ int main(void)
 	// path, along -z), and the values the traced samples were made with
 	glm::vec3 playerPosition(0.0f), tracedPosition(0.0f);
 	float heading = 0.0f, tracedHeading = 0.0f;
+	bool characterMoved = true;   // the path tracer's copy of the character is out of date
 
 	// Animation clock: only advances while W is held, so releasing W freezes the pose.
 	float animTime = kStartPoseTime;
@@ -1796,6 +1882,7 @@ int main(void)
 			tracedHeading = heading;
 			tracer.setLight(glm::vec3(worldToScene * glm::vec4(capLight, 1.0f)), kLightIntensity, kLightRange);
 			tracer.reset();
+			characterMoved = true;
 		}
 		glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
 		glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
@@ -1806,6 +1893,11 @@ int main(void)
 			// of the character hide it
 			TraceCamera camera = {glm::vec3(worldToScene * glm::vec4(kEyeCenter, 1.0f)),
 				glm::vec3(worldToSceneRotation * glm::vec4(viewDirection, 0.0f)), kUp, kFoV, aspect};
+			// The character's shadow: its mesh, skinned on the CPU, in the tracer's (scene) space
+			if (characterMoved) {
+				tracer.setCharacter(bot.tracedTriangles(worldToScene, 1), kCapLightClearance);
+				characterMoved = false;
+			}
 			tracer.renderFrame(camera);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		} else {

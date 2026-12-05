@@ -90,6 +90,8 @@ class Bvh {
 public:
 	void build(std::vector<RtTriangle> triangles) {
 		triangles_ = std::move(triangles);
+		source_.resize(triangles_.size());
+		std::iota(source_.begin(), source_.end(), 0);
 		nodes_.clear();
 		if (triangles_.empty()) return;
 		std::vector<glm::vec3> centroids(triangles_.size());
@@ -99,6 +101,32 @@ public:
 		nodes_.push_back(BvhNode());
 		buildNode(0, 0, static_cast<int>(triangles_.size()), centroids);
 	}
+
+	// Moves the triangles (the same ones, in the order given to build) and updates the boxes but
+	// keeps the tree: much faster than build() for a mesh that only changes shape (the animated
+	// character). Children are stored after their parent, so going backwards visits them first.
+	void refit(const std::vector<RtTriangle> &triangles) {
+		for (size_t i = 0; i < triangles_.size(); ++i) {
+			triangles_[i] = triangles[source_[i]];
+		}
+		for (int n = static_cast<int>(nodes_.size()) - 1; n >= 0; --n) {
+			BvhNode &node = nodes_[n];
+			if (node.count > 0) {
+				node.boundsMin = glm::vec3(FLT_MAX);
+				node.boundsMax = glm::vec3(-FLT_MAX);
+				for (int i = node.firstOrLeft; i < node.firstOrLeft + node.count; ++i) {
+					const RtTriangle &t = triangles_[i];
+					node.boundsMin = glm::min(node.boundsMin, glm::min(t.p0, glm::min(t.p1, t.p2)));
+					node.boundsMax = glm::max(node.boundsMax, glm::max(t.p0, glm::max(t.p1, t.p2)));
+				}
+			} else {
+				node.boundsMin = glm::min(nodes_[node.firstOrLeft].boundsMin, nodes_[node.firstOrLeft + 1].boundsMin);
+				node.boundsMax = glm::max(nodes_[node.firstOrLeft].boundsMax, nodes_[node.firstOrLeft + 1].boundsMax);
+			}
+		}
+	}
+
+	size_t size() const { return triangles_.size(); }
 
 	const RtTriangle &triangle(int index) const { return triangles_[index]; }
 
@@ -192,12 +220,15 @@ private:
 		}
 		std::vector<RtTriangle> sortedTris(count);
 		std::vector<glm::vec3> sortedCentroids(count);
+		std::vector<int> sortedSource(count);
 		for (int i = 0; i < count; ++i) {
 			sortedTris[i] = triangles_[order[i]];
 			sortedCentroids[i] = centroids[order[i]];
+			sortedSource[i] = source_[order[i]];
 		}
 		std::copy(sortedTris.begin(), sortedTris.end(), triangles_.begin() + first);
 		std::copy(sortedCentroids.begin(), sortedCentroids.end(), centroids.begin() + first);
+		std::copy(sortedSource.begin(), sortedSource.end(), source_.begin() + first);
 		int left = static_cast<int>(nodes_.size());
 		nodes_.push_back(BvhNode());
 		nodes_.push_back(BvhNode());
@@ -208,6 +239,7 @@ private:
 	}
 
 	std::vector<RtTriangle> triangles_;
+	std::vector<int> source_;   // source_[i] = index, in the list given to build(), of triangles_[i]
 	std::vector<BvhNode> nodes_;
 };
 
@@ -306,6 +338,17 @@ public:
 		lights_[0] = {position, intensity, range};
 	}
 	// Fixed lights (under the lamp mushrooms' caps), all with the same intensity and range
+	// The character, for shadows only (camera rays don't see it; OpenGL draws it). Shadow rays to
+	// the cap light ignore it for their last capLightClearance, as that light is inside its cap.
+	// Only the first call builds the tree; later poses just refit it.
+	void setCharacter(std::vector<RtTriangle> triangles, float capLightClearance) {
+		if (characterBvh_.size() == triangles.size()) {
+			characterBvh_.refit(triangles);
+		} else {
+			characterBvh_.build(std::move(triangles));
+		}
+		capLightClearance_ = capLightClearance;
+	}
 	void setLampLights(const std::vector<glm::vec3> &positions, glm::vec3 intensity, float range) {
 		lights_.resize(1);
 		for (const glm::vec3 &position : positions) {
@@ -388,6 +431,22 @@ private:
 		return false;
 	}
 
+	// Does the character block the ray before maxT? See-through texels (alpha < 0.5, discarded by
+	// bot.frag too) let the ray pass, so it keeps looking behind them.
+	bool characterBlocks(const Ray &ray, float maxT) const {
+		float tMin = kRayMin;
+		for (int tries = 0; tries < 8 && tMin < maxT; ++tries) {
+			TriangleHit hit;
+			hit.t = maxT;
+			if (!characterBvh_.intersect(ray, tMin, hit)) return false;
+			const RtTriangle &tri = characterBvh_.triangle(hit.triangle);
+			glm::vec2 uv = tri.t0 * (1.0f - hit.u - hit.v) + tri.t1 * hit.u + tri.t2 * hit.v;
+			if (tri.texture < 0 || textures_[tri.texture].sample(uv).a >= 0.5f) return true;
+			tMin = hit.t + 1e-3f;
+		}
+		return false;
+	}
+
 	bool inLightRange(const glm::vec3 &position) const {
 		for (const PointLight &light : lights_) {
 			glm::vec3 toLight = nearestCopy(light.position, position) - position;
@@ -444,6 +503,8 @@ private:
 		if (cosine <= 0.0f) return glm::vec3(0.0f);
 		Ray shadow = {s.position + s.faceNormal * kSurfaceOffset, wi};
 		if (occluded(shadow, distance)) return glm::vec3(0.0f);
+		float characterMaxT = &light == &lights_[0] ? distance - capLightClearance_ : distance;
+		if (characterBlocks(shadow, characterMaxT)) return glm::vec3(0.0f);
 		return s.albedo / kPi * light.intensity * cosine / distance2 * (fade * fade);
 	}
 
@@ -501,6 +562,8 @@ private:
 	// Tiled part of the scene: one copy, traced at each offset. Lights repeat with the tiles too
 	// (their ranges must be under half a period, so only the nearest copy of each can reach).
 	Bvh tileBvh_;
+	Bvh characterBvh_;
+	float capLightClearance_ = 0.0f;
 	glm::vec2 tilePeriod_ = glm::vec2(0.0f);
 	std::vector<glm::vec3> tileOffsets_;
 	std::vector<CpuImage> textures_;
