@@ -1912,7 +1912,8 @@ int main(void)
 		glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
 		glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
 		glm::mat4 viewProjection = projectionMatrix * viewMatrix;
-		skybox.render(projectionMatrix, viewMatrix);
+		// The sky turns with the scene (only the rotation of sceneToWorld is used)
+		skybox.render(projectionMatrix, viewMatrix * sceneToWorld);
 		if (usePathTracing) {
 			// Traced ground and mushrooms over the sky; they write depth, so mushrooms in front
 			// of the character hide it
@@ -1923,7 +1924,6 @@ int main(void)
 				tracer.setCharacter(bot.tracedTriangles(worldToScene, 1), kCapLightClearance);
 				characterMoved = false;
 			}
-			tracer.setSkyRotation(glm::mat3(sceneToWorld));
 			tracer.renderFrame(camera);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		} else {
