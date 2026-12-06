@@ -1609,6 +1609,7 @@ static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::v
 		t.n2 = c.normal;
 		t.t0 = a.uv; t.t1 = b.uv; t.t2 = c.uv;
 		t.texture = a.uv.x >= 0.0f ? texture : -1;
+		t.glow = color.a;
 		triangles.push_back(t);
 	}
 }

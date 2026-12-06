@@ -25,6 +25,7 @@ static const int kMaxBounces = 1;          // diffuse bounces after the first hi
 static const int kBounceSamples = 3;       // bounce paths averaged per pixel each frame (less noise, slower)
 static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
 static const float kAmbientLight = 0.1f;   // same global ambient as the OpenGL shaders
+static const float kGlowStrength = 0.15f;  // glowing caps, as glowStrength in mushroom.frag
 static const float kWaterReflectance = 0.5f;   // water's reflection looking straight down (real water: 0.02),
                                                // rising to 1 at grazing angles (Fresnel)
 static const float kRayMin = 0.01f;        // ignore hits closer than this
@@ -40,6 +41,7 @@ struct RtTriangle {
 	glm::vec3 color;   // linear albedo, used when there is no texture
 	int texture;       // index into the path tracer's textures, -1 = none
 	bool water = false;   // calm water: a mirror over its own colour
+	float glow = 0.0f;    // how much the surface glows (mushroom caps), as in mushroom.frag
 };
 
 struct Ray {
@@ -426,6 +428,7 @@ public:
 private:
 	struct Surface {
 		glm::vec3 position, normal, faceNormal, albedo;
+		float glow = 0.0f;
 		bool water = false;
 		bool character = false;
 	};
@@ -453,6 +456,7 @@ private:
 		glm::vec2 uv = tri.t0 * w + tri.t1 * best.u + tri.t2 * best.v;
 		surface.albedo = tri.texture >= 0 ? glm::vec3(textures_[tri.texture].sample(uv)) : tri.color;
 		surface.water = tri.water;
+		surface.glow = tri.glow;
 		surface.character = hitBvh == &characterBvh_;
 		if (surface.character) surface.normal = surface.faceNormal;   // its traced copy has no normals
 		return true;
@@ -528,7 +532,7 @@ private:
 		Surface hit;
 		if (!traceClosest(ray, hit, true)) return skyRadiance(ray.direction);
 		if (hit.character) return characterColor(hit);
-		return hit.albedo * kAmbientLight + directLightAll(hit);
+		return hit.albedo * (kAmbientLight + hit.glow * kGlowStrength) + directLightAll(hit);
 	}
 
 	// The character shaded as bot.frag does: ambient plus each light, unshadowed and not divided by pi
@@ -627,7 +631,7 @@ private:
 		if (!traceClosest(ray, s)) return glm::vec3(0.0f);
 		distance = glm::length(s.position - ray.origin);
 		if (s.water) return waterColor(ray, s);                               // no bounces: the reflection is enough
-		glm::vec3 ambient = s.albedo * kAmbientLight;
+		glm::vec3 ambient = s.albedo * (kAmbientLight + s.glow * kGlowStrength);   // with its own glow
 		if (!inLightRange(s.position)) return ambient;                        // out of the light's reach
 		glm::vec3 bounced(0.0f);
 		for (int k = 0; k < kBounceSamples; ++k) {
