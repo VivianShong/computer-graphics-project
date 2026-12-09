@@ -454,8 +454,8 @@ static const float kLampLightDrop = 0.4f;      // below the stem top, in cap hei
 // OpenGL: lamp light on the character, one light per lamp, shadowed with traced rays
 static const float kCharacterLampRange = 300.0f;
 static const int kMaxCharacterLamps = 8;       // must match kMaxLamps in bot.frag
-// OpenGL lamp lights on the mushrooms and ground: one per lamp, at the centre of its ring
-static const int kMaxTileLamps = 8;            // must match kMaxLamps in mushroom.frag and ground.frag
+// OpenGL lamp lights on the mushrooms and ground: the same rings as the path tracer's
+static const int kMaxTileLamps = 16;           // must match kMaxLamps in mushroom.frag and ground.frag
 static const float kTileOverhang = 60.0f;      // mushrooms can stick out this far past their tile
 // Gills: raised white ridges under each cap, running out from the stem
 static const int kGillCount = 30;              // gills at the rim; every other one is shorter
@@ -1805,23 +1805,13 @@ static bool tileReaches(const glm::vec3 &offset, const glm::vec3 &point, float r
 	return dx * dx + dz * dz < range * range;
 }
 
-// One OpenGL light per lamp, at the centre of its ring of path tracer lights (first tile)
-static std::vector<glm::vec3> lampCentres(const std::vector<glm::vec3> &lampLights) {
-	std::vector<glm::vec3> centres;
-	for (size_t first = 0; first + kLampLightCount <= lampLights.size(); first += kLampLightCount) {
-		glm::vec3 centre(0.0f);
-		for (int k = 0; k < kLampLightCount; ++k) centre += lampLights[first + k];
-		centres.push_back(centre / float(kLampLightCount));
-	}
-	return centres;
-}
-
 // Constant light settings of a program that uses the lighting in mushroom.frag / ground.frag
 static void setLightConstants(GLuint program) {
 	glUseProgram(program);
 	glUniform3fv(glGetUniformLocation(program, "lightIntensity"), 1, &kLightIntensity[0]);
 	glUniform1f(glGetUniformLocation(program, "lightRange"), kLightRange);
-	glUniform3fv(glGetUniformLocation(program, "lampIntensity"), 1, &kLampLightIntensity[0]);
+	glm::vec3 lampIntensity = kLampLightIntensity / float(kLampLightCount);   // shared by the ring
+	glUniform3fv(glGetUniformLocation(program, "lampIntensity"), 1, &lampIntensity[0]);
 	glUniform1f(glGetUniformLocation(program, "lampRange"), kLampLightRange);
 	glUniform1i(glGetUniformLocation(program, "shadowMap"), 1);
 }
@@ -1843,12 +1833,12 @@ static void setDepthPass(GLuint program, bool depthPass) {
 // The lamps that reach tile copy `offset` (from it and its neighbours); `lightingOffset` is where
 // the drawn mesh is in the scene
 static void setTileLamps(GLuint program, const glm::vec3 &offset, const glm::vec3 &lightingOffset,
-	const std::vector<glm::vec3> &centres) {
+	const std::vector<glm::vec3> &lights) {
 	std::vector<glm::vec3> positions;
 	for (int i = -1; i <= 1; ++i) {
 		for (int k = -1; k <= 1; ++k) {
-			for (const glm::vec3 &centre : centres) {
-				glm::vec3 position = centre + offset + glm::vec3(i * kTileSize, 0.0f, k * kTileSize);
+			for (const glm::vec3 &light : lights) {
+				glm::vec3 position = light + offset + glm::vec3(i * kTileSize, 0.0f, k * kTileSize);
 				if (tileReaches(offset, position, kLampLightRange) && static_cast<int>(positions.size()) < kMaxTileLamps) {
 					positions.push_back(position);
 				}
@@ -1925,7 +1915,7 @@ int main(void)
 
 	// OpenGL lights, with the same ranges as the path tracer's
 	for (GLuint program : {mushrooms.programID, ground.programID}) setLightConstants(program);
-	const std::vector<glm::vec3> lamps = lampCentres(mushrooms.lampLights);
+	const std::vector<glm::vec3> &lamps = mushrooms.lampLights;
 	ShadowMap capShadow;
 	capShadow.initialize(kCapShadowMapSize);
 	setSkyReflection(ground.programID, skybox);

@@ -15,7 +15,7 @@ uniform bool depthPass;   // drawing into the shadow map
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
 uniform float lightRange;
-const int kMaxLamps = 8;
+const int kMaxLamps = 16;
 uniform int lampCount;
 uniform vec3 lampPositions[kMaxLamps];
 uniform vec3 lampIntensity;
