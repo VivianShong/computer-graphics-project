@@ -11,11 +11,12 @@ out vec4 color;
 out vec2 uv;
 
 uniform mat4 MVP;
+uniform vec3 tileOffset;   // where this tile copy is in the scene
 
 void main() {
-    // Mushroom vertices are already in world space
+    // Lit in scene space: the tile's own space moved to where this copy is
     gl_Position = MVP * vec4(vertexPosition, 1.0);
-    worldPosition = vertexPosition;
+    worldPosition = vertexPosition + tileOffset;
     worldNormal = vertexNormal;
     color = vertexColor;
     uv = vertexUV;

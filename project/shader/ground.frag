@@ -4,21 +4,43 @@ in vec3 worldPosition;
 
 out vec3 finalColor;
 
+// Lights as in the path tracer: the cap light and the lamp lights near this tile, fading out by
+// their ranges
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
+uniform float lightRange;
+const int kMaxLamps = 8;
+uniform int lampCount;
+uniform vec3 lampPositions[kMaxLamps];
+uniform vec3 lampIntensity;
+uniform float lampRange;
+
+const vec3 ambientLight = vec3(0.1, 0.1, 0.1);
+const float pi = 3.1415926;
+
+// Lambertian light from a point light (brdf = colour / pi; the caller multiplies by the colour)
+vec3 pointLight(vec3 p, vec3 N, vec3 position, vec3 intensity, float range)
+{
+	vec3 toLight = position - p;
+	float distanceSquared = dot(toLight, toLight);
+	float fade = max(1.0 - distanceSquared * distanceSquared / pow(range, 4.0), 0.0);
+	return intensity / pi * max(dot(N, normalize(toLight)), 0.0) / distanceSquared * fade * fade;
+}
+
+vec3 directLight(vec3 p, vec3 N)
+{
+	vec3 light = pointLight(p, N, lightPosition, lightIntensity, lightRange);
+	for (int i = 0; i < lampCount; ++i)
+		light += pointLight(p, N, lampPositions[i], lampIntensity, lampRange);
+	return light;
+}
 
 const vec3 baseColor = vec3(0, 0.2, 0.9);
-const vec3 ambientLight = vec3(0.1, 0.1, 0.1);
 const vec3 normal = vec3(0.0, 1.0, 0.0);
 
 void main()
 {
-	// Lighting
-	vec3 lightDir = lightPosition - worldPosition;
-	float lightDist = dot(lightDir, lightDir);
-	lightDir = normalize(lightDir);
-	vec3 diffuse = lightIntensity * clamp(dot(lightDir, normal), 0.0, 1.0) / lightDist;
-	vec3 v = baseColor * (ambientLight + diffuse);
+	vec3 v = baseColor * (ambientLight + directLight(worldPosition, normal));
 
 	// Tone mapping
 	v = v / (1.0 + v);

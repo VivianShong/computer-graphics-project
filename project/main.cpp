@@ -269,8 +269,6 @@ struct Ground {
 	GLuint vertexBufferID = 0;
 	GLuint programID = 0;
 	GLint mvpMatrixID = -1;
-	GLint lightPositionID = -1;
-	GLint lightIntensityID = -1;
 
 	void initialize(float height, float halfSize) {
 		// Two triangles, counter-clockwise when seen from above
@@ -297,19 +295,15 @@ struct Ground {
 			return;
 		}
 		mvpMatrixID = glGetUniformLocation(programID, "MVP");
-		lightPositionID = glGetUniformLocation(programID, "lightPosition");
-		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 	}
 
-	void render(const glm::mat4 &viewProjection,
-		const glm::vec3 &lightPosition, const glm::vec3 &lightIntensity) {
+	// The lights are set beforehand (setFrameLights, setTileLamps)
+	void render(const glm::mat4 &viewProjection) {
 		if (programID == 0) {
 			return;
 		}
 		glUseProgram(programID);
 		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &viewProjection[0][0]);
-		glUniform3fv(lightPositionID, 1, &lightPosition[0]);
-		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 		glBindVertexArray(vertexArrayID);
 		glDrawArrays(GL_TRIANGLES, 0, 6);
 		glBindVertexArray(0);
@@ -407,6 +401,9 @@ static const float kLampLightDrop = 0.4f;      // below the stem top, in cap hei
 // OpenGL: lamp light on the character, one light per lamp, shadowed with traced rays
 static const float kCharacterLampRange = 300.0f;
 static const int kMaxCharacterLamps = 8;       // must match kMaxLamps in bot.frag
+// OpenGL lamp lights on the mushrooms and ground: one per lamp, at the centre of its ring
+static const int kMaxTileLamps = 8;            // must match kMaxLamps in mushroom.frag and ground.frag
+static const float kTileOverhang = 60.0f;      // mushrooms can stick out this far past their tile
 // Gills: raised white ridges under each cap, running out from the stem
 static const int kGillCount = 30;              // gills at the rim; every other one is shorter
 static const float kGillWidth = 1.0f;          // fraction of the spacing a gill covers
@@ -447,8 +444,6 @@ struct Mushrooms {
 	GLuint indexBufferID = 0;
 	GLuint programID = 0;
 	GLint mvpMatrixID = -1;
-	GLint lightPositionID = -1;
-	GLint lightIntensityID = -1;
 	GLsizei indexCount = 0;
 	GLuint textureID = 0;
 	GLint textureSamplerID = -1;
@@ -757,21 +752,17 @@ struct Mushrooms {
 			return;
 		}
 		mvpMatrixID = glGetUniformLocation(programID, "MVP");
-		lightPositionID = glGetUniformLocation(programID, "lightPosition");
-		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 		textureID = LoadTextureTileBox(mushroomTexturePath);
 	}
 
-	void render(const glm::mat4 &viewProjection,
-		const glm::vec3 &lightPosition, const glm::vec3 &lightIntensity) {
+	// The lights are set beforehand (setFrameLights, setTileLamps)
+	void render(const glm::mat4 &viewProjection) {
 		if (programID == 0) {
 			return;
 		}
 		glUseProgram(programID);
 		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &viewProjection[0][0]);
-		glUniform3fv(lightPositionID, 1, &lightPosition[0]);
-		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
@@ -1727,6 +1718,64 @@ static void characterLamps(const PathTracer &tracer, const std::vector<glm::vec3
 	}
 }
 
+// Can a light at `point` reach any part of the tile copy at `offset`?
+// Decides which lamps to send to each tile's shader
+static bool tileReaches(const glm::vec3 &offset, const glm::vec3 &point, float range) {
+	float half = 0.5f * kTileSize + kTileOverhang;
+	float dx = std::max(std::fabs(point.x - offset.x) - half, 0.0f);
+	float dz = std::max(std::fabs(point.z - (offset.z - 0.5f * kTileSize)) - half, 0.0f);
+	return dx * dx + dz * dz < range * range;
+}
+
+// One OpenGL light per lamp, at the centre of its ring of path tracer lights (first tile)
+static std::vector<glm::vec3> lampCentres(const std::vector<glm::vec3> &lampLights) {
+	std::vector<glm::vec3> centres;
+	for (size_t first = 0; first + kLampLightCount <= lampLights.size(); first += kLampLightCount) {
+		glm::vec3 centre(0.0f);
+		for (int k = 0; k < kLampLightCount; ++k) centre += lampLights[first + k];
+		centres.push_back(centre / float(kLampLightCount));
+	}
+	return centres;
+}
+
+// Constant light settings of a program that uses the lighting in mushroom.frag / ground.frag
+static void setLightConstants(GLuint program) {
+	glUseProgram(program);
+	glUniform3fv(glGetUniformLocation(program, "lightIntensity"), 1, &kLightIntensity[0]);
+	glUniform1f(glGetUniformLocation(program, "lightRange"), kLightRange);
+	glUniform3fv(glGetUniformLocation(program, "lampIntensity"), 1, &kLampLightIntensity[0]);
+	glUniform1f(glGetUniformLocation(program, "lampRange"), kLampLightRange);
+}
+
+// This frame's cap light (scene space)
+static void setFrameLights(GLuint program, const glm::vec3 &capLight) {
+	glUseProgram(program);
+	glUniform3fv(glGetUniformLocation(program, "lightPosition"), 1, &capLight[0]);
+}
+
+// The lamps that reach tile copy `offset` (from it and its neighbours); `lightingOffset` is where
+// the drawn mesh is in the scene
+static void setTileLamps(GLuint program, const glm::vec3 &offset, const glm::vec3 &lightingOffset,
+	const std::vector<glm::vec3> &centres) {
+	std::vector<glm::vec3> positions;
+	for (int i = -1; i <= 1; ++i) {
+		for (int k = -1; k <= 1; ++k) {
+			for (const glm::vec3 &centre : centres) {
+				glm::vec3 position = centre + offset + glm::vec3(i * kTileSize, 0.0f, k * kTileSize);
+				if (tileReaches(offset, position, kLampLightRange) && static_cast<int>(positions.size()) < kMaxTileLamps) {
+					positions.push_back(position);
+				}
+			}
+		}
+	}
+	glUseProgram(program);
+	glUniform3fv(glGetUniformLocation(program, "tileOffset"), 1, &lightingOffset[0]);
+	glUniform1i(glGetUniformLocation(program, "lampCount"), static_cast<GLint>(positions.size()));
+	if (!positions.empty()) {
+		glUniform3fv(glGetUniformLocation(program, "lampPositions"), static_cast<GLsizei>(positions.size()), &positions[0][0]);
+	}
+}
+
 int main(void)
 {
 	if (!glfwInit())
@@ -1783,14 +1832,13 @@ int main(void)
 	mushrooms.initialize(kGroundHeight);
 
 	// Without path tracing, OpenGL draws the ground too
+	// (drawn one tile at a time in scene space, like the mushrooms)
 	Ground ground;
-	ground.initialize(kGroundHeight, kGroundHalfSize);
+	ground.initialize(kGroundHeight, 0.5f * kTileSize);
 
-	// The OpenGL shaders fade out with the same light range as the path tracer
-	for (GLuint program : {mushrooms.programID, ground.programID, bot.programID}) {
-		glUseProgram(program);
-		glUniform1f(glGetUniformLocation(program, "lightRange"), kLightRange);
-	}
+	// OpenGL lights, with the same ranges as the path tracer's
+	for (GLuint program : {mushrooms.programID, ground.programID}) setLightConstants(program);
+	const std::vector<glm::vec3> lamps = lampCentres(mushrooms.lampLights);
 
 	// The ground and mushrooms are path traced on the CPU (texture 0 = mushrooms); OpenGL draws
 	// the sky behind them and the character on top
@@ -1928,13 +1976,18 @@ int main(void)
 			tracer.renderFrame(camera);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		} else {
-			ground.render(viewProjection, capLight, kLightIntensity);
+			// Lit in scene space, as in the path tracer
+			glm::vec3 sceneCapLight(worldToScene * glm::vec4(capLight, 1.0f));
+			for (GLuint program : {mushrooms.programID, ground.programID}) setFrameLights(program, sceneCapLight);
+			const glm::vec3 groundCentre(0.0f, 0.0f, -0.5f * kTileSize);   // a tile spans z in [-kTileSize, 0]
 			for (int i = -kTileCopies; i <= kTileCopies; ++i) {
 				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
-					glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), glm::vec3(i * kTileSize, 0.0f, k * kTileSize));
-					// Mushrooms are lit in their own (tile) space, so the light is moved there too
-					glm::vec3 tileLight(glm::inverse(tileToWorld) * glm::vec4(capLight, 1.0f));
-					mushrooms.render(viewProjection * tileToWorld, tileLight, kLightIntensity);
+					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
+					glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), offset);
+					setTileLamps(ground.programID, offset, offset + groundCentre, lamps);
+					ground.render(viewProjection * tileToWorld * glm::translate(glm::mat4(1.0f), groundCentre));
+					setTileLamps(mushrooms.programID, offset, offset, lamps);
+					mushrooms.render(viewProjection * tileToWorld);
 				}
 			}
 		}
