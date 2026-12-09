@@ -25,6 +25,16 @@ uniform float lampRange;
 uniform mat4 lightMatrix;
 uniform sampler2D shadowMap;
 
+// Shadow maps of the ring lights of the lamps nearest the character, one layer each; a lamp light's
+// layer is -1 if it has none. Depths are compared as distances, so the bias is in scene units.
+const int kMaxLampShadows = 8;
+uniform sampler2DArray lampShadowMaps;
+uniform mat4 lampLightMatrices[kMaxLampShadows];
+uniform int lampShadowLayers[kMaxLamps];
+uniform float lampShadowNear;
+uniform float lampShadowFar;
+const float lampShadowBias = 1.0;
+
 const vec3 ambientLight = vec3(0.1, 0.1, 0.1);
 const float pi = 3.1415926;
 
@@ -50,11 +60,34 @@ float capShadow(vec3 p)
 	return 1.0;
 }
 
+// Distance below a lamp light, from a depth in its shadow map
+float lampDistance(float depth)
+{
+	float ndc = depth * 2.0 - 1.0;
+	return 2.0 * lampShadowNear * lampShadowFar /
+		(lampShadowFar + lampShadowNear - ndc * (lampShadowFar - lampShadowNear));
+}
+
+// 0 where something between p and a lamp light hides it
+float lampShadow(vec3 p, int layer)
+{
+	if (layer < 0)
+		return 1.0;
+	vec4 lightClip = lampLightMatrices[layer] * vec4(p, 1.0);
+	vec3 projected = lightClip.xyz / lightClip.w * 0.5 + 0.5;
+	if (lightClip.w > 0.0 && all(greaterThanEqual(projected, vec3(0.0))) &&
+		all(lessThanEqual(projected, vec3(1.0)))) {
+		float existingDepth = texture(lampShadowMaps, vec3(projected.xy, float(layer))).r;
+		return (lampDistance(projected.z) >= lampDistance(existingDepth) + lampShadowBias) ? 0.0 : 1.0;
+	}
+	return 1.0;
+}
+
 vec3 directLight(vec3 p, vec3 N)
 {
 	vec3 light = pointLight(p, N, lightPosition, lightIntensity, lightRange) * capShadow(p);
 	for (int i = 0; i < lampCount; ++i)
-		light += pointLight(p, N, lampPositions[i], lampIntensity, lampRange);
+		light += pointLight(p, N, lampPositions[i], lampIntensity, lampRange) * lampShadow(p, lampShadowLayers[i]);
 	return light;
 }
 
