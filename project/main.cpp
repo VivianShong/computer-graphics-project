@@ -1810,9 +1810,11 @@ static void setFrameLights(GLuint program, const glm::vec3 &capLight, const glm:
 	glUniformMatrix4fv(glGetUniformLocation(program, "lightMatrix"), 1, GL_FALSE, &lightMatrix[0][0]);
 }
 
+// While drawing into the shadow map, its unit (1) is empty, so shadowMap points at unit 0 instead
 static void setDepthPass(GLuint program, bool depthPass) {
 	glUseProgram(program);
 	glUniform1i(glGetUniformLocation(program, "depthPass"), depthPass);
+	glUniform1i(glGetUniformLocation(program, "shadowMap"), depthPass ? 0 : 1);
 }
 
 // The lamps that reach tile copy `offset` (from it and its neighbours); `lightingOffset` is where
