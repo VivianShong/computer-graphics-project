@@ -456,6 +456,7 @@ static const float kCapLightClearance = 30.0f;   // path tracer: the head and ca
 // OpenGL: the cap light's shadow map looks straight down from it
 static const int kCapShadowMapSize = 4096;
 static const float kCapShadowFoV = 150.0f;
+static const float kCapShadowNear = 5.0f;
 
 // Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
 static const float normalRunSpeed = 2.5f;
@@ -2161,12 +2162,13 @@ int main(void)
 		skybox.render(projectionMatrix, viewMatrix * sceneToWorld);
 		// OpenGL ground and mushrooms, lit in scene space as in the path tracer
 		glm::vec3 sceneCapLight(worldToScene * glm::vec4(capLight, 1.0f));
-		// The cap light's shadow map, looking down from it (as in Lab 3). The head and cap are
-		// nearer than kCapLightClearance, so they cast no shadow, as in the path tracer.
-		glm::mat4 capLightMatrix = glm::perspective(glm::radians(kCapShadowFoV), 1.0f, kCapLightClearance, kLightRange) *
+		// The cap light's shadow map, looking down from it (as in Lab 3). The head and cap within
+		// kCapLightClearance of the light cast no shadow from it, as in the path tracer.
+		glm::mat4 capLightMatrix = glm::perspective(glm::radians(kCapShadowFoV), 1.0f, kCapShadowNear, kLightRange) *
 			glm::lookAt(sceneCapLight, sceneCapLight - kUp, glm::vec3(0.0f, 0.0f, -1.0f));
 		// Shadow casters: the character and the mushrooms of the tiles the light reaches
-		auto drawShadowCasters = [&](const glm::mat4 &lightMatrix, const glm::vec3 &light, float range) {
+		// (the character's parts within `clearance` of the light left out)
+		auto drawShadowCasters = [&](const glm::mat4 &lightMatrix, const glm::vec3 &light, float range, float clearance) {
 			for (int i = -kTileCopies; i <= kTileCopies; ++i) {
 				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
 					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
@@ -2175,11 +2177,15 @@ int main(void)
 					}
 				}
 			}
+			glm::vec3 worldLight(sceneToWorld * glm::vec4(light, 1.0f));
+			glUseProgram(bot.programID);
+			glUniform3fv(glGetUniformLocation(bot.programID, "shadowLightPosition"), 1, &worldLight[0]);
+			glUniform1f(glGetUniformLocation(bot.programID, "shadowClearance"), clearance);
 			bot.render(lightMatrix * worldToScene, capLight, kLightIntensity);
 		};
 		for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, true);
 		capShadow.beginDepthPass();
-		drawShadowCasters(capLightMatrix, sceneCapLight, kLightRange);
+		drawShadowCasters(capLightMatrix, sceneCapLight, kLightRange, kCapLightClearance);
 		capShadow.endDepthPass(framebufferWidth, framebufferHeight);
 		// The nearest lamps' ring lights, each with its own map looking down from it (OpenGL mode
 		// only: with path tracing, OpenGL draws only tiles too far from the character)
@@ -2192,7 +2198,7 @@ int main(void)
 				lampLightMatrices.push_back(glm::perspective(glm::radians(kLampShadowFoV), 1.0f, kLampShadowNear, kLampLightRange) *
 					glm::lookAt(light, light - kUp, glm::vec3(0.0f, 0.0f, -1.0f)));
 				lampShadows.beginDepthPass(static_cast<int>(layer));
-				drawShadowCasters(lampLightMatrices.back(), light, kLampLightRange);
+				drawShadowCasters(lampLightMatrices.back(), light, kLampLightRange, 0.0f);
 			}
 			lampShadows.endDepthPasses(framebufferWidth, framebufferHeight);
 			for (GLuint program : {mushrooms.programID, ground.programID}) {

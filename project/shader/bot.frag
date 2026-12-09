@@ -9,7 +9,11 @@ out vec3 finalColor;
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
 uniform sampler2D textureSampler;
-uniform bool depthPass;   // drawing into the cap light's shadow map
+uniform bool depthPass;   // drawing into a shadow map
+// In the depth pass, parts within shadowClearance of the light cast no shadow (the cap light is
+// inside the character's cap)
+uniform vec3 shadowLightPosition;
+uniform float shadowClearance;
 
 // Lamp mushroom lights; each intensity already includes how much of the lamp the character can
 // see (tested with traced shadow rays). They fade out by lampRange.
@@ -27,6 +31,8 @@ void main()
 	if (texel.a < 0.5)
 		discard;
 	if (depthPass) {
+		if (distance(worldPosition, shadowLightPosition) < shadowClearance)
+			discard;
 		finalColor = vec3(0.0);
 		return;
 	}

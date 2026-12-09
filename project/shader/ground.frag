@@ -41,15 +41,28 @@ vec3 pointLight(vec3 p, vec3 N, vec3 position, vec3 intensity, float range)
 	return intensity / pi * max(dot(N, normalize(toLight)), 0.0) / distanceSquared * fade * fade;
 }
 
-// 0 where something between p and the cap light hides it (as the path tracer's shadow ray)
+// Soft shadow edges (PCF): each shadow test averages a grid of samples pcfSpacing texels apart,
+// pcfRadius samples out from the centre in each direction
+const int pcfRadius = 2;
+const float pcfSpacing = 2.0;
+const float pcfSamples = float((2 * pcfRadius + 1) * (2 * pcfRadius + 1));
+
+// Lit fraction, 0 where something between p and the cap light hides it
 float capShadow(vec3 p)
 {
 	vec4 lightClip = lightMatrix * vec4(p, 1.0);
 	vec3 projected = lightClip.xyz / lightClip.w * 0.5 + 0.5;
 	if (lightClip.w > 0.0 && all(greaterThanEqual(projected, vec3(0.0))) &&
 		all(lessThanEqual(projected, vec3(1.0)))) {
-		float existingDepth = texture(shadowMap, projected.xy).r;
-		return (projected.z >= existingDepth + 1e-3) ? 0.0 : 1.0;
+		vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+		float lit = 0.0;
+		for (int x = -pcfRadius; x <= pcfRadius; ++x) {
+			for (int y = -pcfRadius; y <= pcfRadius; ++y) {
+				float existingDepth = texture(shadowMap, projected.xy + vec2(x, y) * pcfSpacing * texel).r;
+				lit += (projected.z >= existingDepth + 1e-3) ? 0.0 : 1.0;
+			}
+		}
+		return lit / pcfSamples;
 	}
 	return 1.0;
 }
@@ -62,7 +75,7 @@ float lampDistance(float depth)
 		(lampShadowFar + lampShadowNear - ndc * (lampShadowFar - lampShadowNear));
 }
 
-// 0 where something between p and a lamp light hides it
+// Lit fraction, 0 where something between p and a lamp light hides it
 float lampShadow(vec3 p, int layer)
 {
 	if (layer < 0)
@@ -71,8 +84,16 @@ float lampShadow(vec3 p, int layer)
 	vec3 projected = lightClip.xyz / lightClip.w * 0.5 + 0.5;
 	if (lightClip.w > 0.0 && all(greaterThanEqual(projected, vec3(0.0))) &&
 		all(lessThanEqual(projected, vec3(1.0)))) {
-		float existingDepth = texture(lampShadowMaps, vec3(projected.xy, float(layer))).r;
-		return (lampDistance(projected.z) >= lampDistance(existingDepth) + lampShadowBias) ? 0.0 : 1.0;
+		vec2 texel = 1.0 / vec2(textureSize(lampShadowMaps, 0).xy);
+		float lightDistance = lampDistance(projected.z);
+		float lit = 0.0;
+		for (int x = -pcfRadius; x <= pcfRadius; ++x) {
+			for (int y = -pcfRadius; y <= pcfRadius; ++y) {
+				float existingDepth = texture(lampShadowMaps, vec3(projected.xy + vec2(x, y) * pcfSpacing * texel, float(layer))).r;
+				lit += (lightDistance >= lampDistance(existingDepth) + lampShadowBias) ? 0.0 : 1.0;
+			}
+		}
+		return lit / pcfSamples;
 	}
 	return 1.0;
 }
