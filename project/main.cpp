@@ -401,8 +401,6 @@ static double lastWPressTime = -1.0;
 static const float kStartPoseTime = 1.36f;
 static const float kPoseBlendSeconds = 0.4f;
 
-// Ground: large enough that its far edge meets the sky's horizon
-static const float kGroundHalfSize = 2000.0f;
 // Height of the character's soles
 static const float kGroundHeight = 27.0f;
 
@@ -1633,11 +1631,11 @@ static RtTriangle plainTriangle(const glm::vec3 &p0, const glm::vec3 &p1, const 
 	return t;
 }
 
-// The ground: two triangles facing up (bigger than kGroundHalfSize, as the traced camera moves
-// around the first tile)
+// The ground: two triangles facing up, under the traced tiles (OpenGL draws the ground past them)
 static std::vector<RtTriangle> groundTriangles() {
-	float h = kGroundHalfSize + kTileSize, y = kGroundHeight;
-	glm::vec3 a(-h, y, -h), b(-h, y, h), c(h, y, h), d(h, y, -h), up(0.0f, 1.0f, 0.0f);
+	float x = (kTracedTileCopies + 0.5f) * kTileSize, y = kGroundHeight;
+	float zNear = kTracedTileCopies * kTileSize, zFar = -(kTracedTileCopies + 1) * kTileSize;   // a tile spans z in [-kTileSize, 0]
+	glm::vec3 a(-x, y, zFar), b(-x, y, zNear), c(x, y, zNear), d(x, y, zFar), up(0.0f, 1.0f, 0.0f);
 	std::vector<RtTriangle> triangles = {plainTriangle(a, b, c, up, kGroundColor), plainTriangle(a, c, d, up, kGroundColor)};
 	for (RtTriangle &t : triangles) t.water = true;
 	return triangles;
@@ -1895,8 +1893,8 @@ int main(void)
 	Mushrooms mushrooms;
 	mushrooms.initialize(kGroundHeight);
 
-	// Without path tracing, OpenGL draws the ground too
-	// (drawn one tile at a time in scene space, like the mushrooms)
+	// OpenGL draws the ground under the tiles it draws (all of them without path tracing, else the
+	// ones past the traced tiles), one tile at a time in scene space, like the mushrooms
 	Ground ground;
 	ground.initialize(kGroundHeight, 0.5f * kTileSize);
 
@@ -2029,9 +2027,45 @@ int main(void)
 		glm::mat4 viewProjection = projectionMatrix * viewMatrix;
 		// The sky turns with the scene (only the rotation of sceneToWorld is used)
 		skybox.render(projectionMatrix, viewMatrix * sceneToWorld);
+		// OpenGL ground and mushrooms, lit in scene space as in the path tracer
+		glm::vec3 sceneCapLight(worldToScene * glm::vec4(capLight, 1.0f));
+		// The cap light's shadow map, looking down from it (as in Lab 3). The head and cap are
+		// nearer than kCapLightClearance, so they cast no shadow, as in the path tracer.
+		glm::mat4 capLightMatrix = glm::perspective(glm::radians(kCapShadowFoV), 1.0f, kCapLightClearance, kLightRange) *
+			glm::lookAt(sceneCapLight, sceneCapLight - kUp, glm::vec3(0.0f, 0.0f, -1.0f));
+		capShadow.beginDepthPass();
+		for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, true);
+		for (int i = -kTileCopies; i <= kTileCopies; ++i) {
+			for (int k = -kTileCopies; k <= kTileCopies; ++k) {
+				glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
+				if (tileReaches(offset, sceneCapLight, kLightRange)) {
+					mushrooms.render(capLightMatrix * glm::translate(glm::mat4(1.0f), offset));
+				}
+			}
+		}
+		bot.render(capLightMatrix * worldToScene, capLight, kLightIntensity);
+		for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, false);
+		capShadow.endDepthPass(framebufferWidth, framebufferHeight);
+
+		for (GLuint program : {mushrooms.programID, ground.programID}) setFrameLights(program, sceneCapLight, capLightMatrix);
+		const glm::vec3 groundCentre(0.0f, 0.0f, -0.5f * kTileSize);   // a tile spans z in [-kTileSize, 0]
+		for (int i = -kTileCopies; i <= kTileCopies; ++i) {
+			for (int k = -kTileCopies; k <= kTileCopies; ++k) {
+				// With path tracing, only the tiles past the traced ones
+				if (usePathTracing && std::abs(i) <= kTracedTileCopies && std::abs(k) <= kTracedTileCopies) {
+					continue;
+				}
+				glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
+				glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), offset);
+				setTileLamps(ground.programID, offset, offset + groundCentre, lamps);
+				ground.render(viewProjection * tileToWorld * glm::translate(glm::mat4(1.0f), groundCentre));
+				setTileLamps(mushrooms.programID, offset, offset, lamps);
+				mushrooms.render(viewProjection * tileToWorld);
+			}
+		}
 		if (usePathTracing) {
-			// Traced ground and mushrooms over the sky; they write depth, so mushrooms in front
-			// of the character hide it
+			// Traced ground and mushrooms over the sky and the far OpenGL tiles; they write depth, so
+			// mushrooms in front of the character hide it
 			TraceCamera camera = {glm::vec3(worldToScene * glm::vec4(kEyeCenter, 1.0f)),
 				glm::vec3(worldToSceneRotation * glm::vec4(viewDirection, 0.0f)), kUp, kFoV, aspect};
 			// The character's shadow: its mesh, skinned on the CPU, in the tracer's (scene) space
@@ -2041,39 +2075,6 @@ int main(void)
 			}
 			tracer.renderFrame(camera);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
-		} else {
-			// Lit in scene space, as in the path tracer
-			glm::vec3 sceneCapLight(worldToScene * glm::vec4(capLight, 1.0f));
-			// The cap light's shadow map, looking down from it (as in Lab 3). The head and cap are
-			// nearer than kCapLightClearance, so they cast no shadow, as in the path tracer.
-			glm::mat4 capLightMatrix = glm::perspective(glm::radians(kCapShadowFoV), 1.0f, kCapLightClearance, kLightRange) *
-				glm::lookAt(sceneCapLight, sceneCapLight - kUp, glm::vec3(0.0f, 0.0f, -1.0f));
-			capShadow.beginDepthPass();
-			for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, true);
-			for (int i = -kTileCopies; i <= kTileCopies; ++i) {
-				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
-					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
-					if (tileReaches(offset, sceneCapLight, kLightRange)) {
-						mushrooms.render(capLightMatrix * glm::translate(glm::mat4(1.0f), offset));
-					}
-				}
-			}
-			bot.render(capLightMatrix * worldToScene, capLight, kLightIntensity);
-			for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, false);
-			capShadow.endDepthPass(framebufferWidth, framebufferHeight);
-
-			for (GLuint program : {mushrooms.programID, ground.programID}) setFrameLights(program, sceneCapLight, capLightMatrix);
-			const glm::vec3 groundCentre(0.0f, 0.0f, -0.5f * kTileSize);   // a tile spans z in [-kTileSize, 0]
-			for (int i = -kTileCopies; i <= kTileCopies; ++i) {
-				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
-					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
-					glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), offset);
-					setTileLamps(ground.programID, offset, offset + groundCentre, lamps);
-					ground.render(viewProjection * tileToWorld * glm::translate(glm::mat4(1.0f), groundCentre));
-					setTileLamps(mushrooms.programID, offset, offset, lamps);
-					mushrooms.render(viewProjection * tileToWorld);
-				}
-			}
 		}
 		glm::vec3 head(worldToScene * glm::vec4(bot.jointWorldPosition("Head"), 1.0f));
 		characterLamps(tracer, mushrooms.lampLights, head, lampPositions, lampIntensities);
