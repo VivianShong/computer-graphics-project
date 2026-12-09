@@ -52,12 +52,51 @@ vec3 directLight(vec3 p, vec3 N)
 	return light;
 }
 
+// Calm water reflects the sky, looked up as the path tracer does: where the reflected direction
+// leaves the (shifted) skybox, and which face's part of the sky image is there
+uniform vec3 cameraPosition;
+uniform sampler2D skySampler;
+uniform vec3 skyCorners[6];
+uniform vec3 skyEdgesU[6];
+uniform vec3 skyEdgesV[6];
+uniform vec2 skyUVCorners[6];
+uniform vec2 skyUVEdgesU[6];
+uniform vec2 skyUVEdgesV[6];
+uniform vec3 skyShift;
+uniform float skyBrightness;
+uniform float waterReflectance;   // looking straight down, rising to 1 at grazing angles (Fresnel)
+
+vec3 skyRadiance(vec3 d)
+{
+	float exit = 1e30;
+	for (int axis = 0; axis < 3; ++axis) {
+		if (abs(d[axis]) < 1e-6) continue;
+		exit = min(exit, (sign(d[axis]) - skyShift[axis]) / d[axis]);
+	}
+	vec3 p = d * exit + skyShift;
+	for (int f = 0; f < 6; ++f) {
+		vec3 rel = p - skyCorners[f];
+		if (abs(dot(rel, normalize(cross(skyEdgesU[f], skyEdgesV[f])))) > 1e-3) continue;
+		float a = dot(rel, skyEdgesU[f]) / dot(skyEdgesU[f], skyEdgesU[f]);
+		float b = dot(rel, skyEdgesV[f]) / dot(skyEdgesV[f], skyEdgesV[f]);
+		vec3 texel = texture(skySampler, skyUVCorners[f] + skyUVEdgesU[f] * a + skyUVEdgesV[f] * b).rgb;
+		// As box.frag shows it, in linear space, with the tone mapping undone
+		vec3 shown = pow(texel * skyBrightness, vec3(2.2));
+		return shown / max(1.0 - shown, vec3(1e-3));
+	}
+	return vec3(0.0);
+}
+
 const vec3 baseColor = vec3(0, 0.2, 0.9);
 const vec3 normal = vec3(0.0, 1.0, 0.0);
 
 void main()
 {
-	vec3 v = baseColor * (ambientLight + directLight(worldPosition, normal));
+	vec3 body = baseColor * (ambientLight + directLight(worldPosition, normal));
+	vec3 view = normalize(worldPosition - cameraPosition);
+	float cosine = max(-dot(view, normal), 0.0);
+	float fresnel = waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0);
+	vec3 v = mix(body, skyRadiance(reflect(view, normal)), fresnel);
 
 	// Tone mapping
 	v = v / (1.0 + v);

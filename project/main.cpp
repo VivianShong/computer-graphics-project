@@ -1675,6 +1675,31 @@ static std::vector<SkyFace> skyFaces(const Skybox &skybox) {
 	return faces;
 }
 
+// The sky the OpenGL water reflects (ground.frag), the same as the path tracer's (texture unit 2)
+static void setSkyReflection(GLuint program, const Skybox &skybox) {
+	std::vector<glm::vec3> corners, edgesU, edgesV;
+	std::vector<glm::vec2> uvCorners, uvEdgesU, uvEdgesV;
+	for (const SkyFace &face : skyFaces(skybox)) {
+		corners.push_back(face.corner);
+		edgesU.push_back(face.edgeU);
+		edgesV.push_back(face.edgeV);
+		uvCorners.push_back(face.uvCorner);
+		uvEdgesU.push_back(face.uvEdgeU);
+		uvEdgesV.push_back(face.uvEdgeV);
+	}
+	glUseProgram(program);
+	glUniform3fv(glGetUniformLocation(program, "skyCorners"), 6, &corners[0][0]);
+	glUniform3fv(glGetUniformLocation(program, "skyEdgesU"), 6, &edgesU[0][0]);
+	glUniform3fv(glGetUniformLocation(program, "skyEdgesV"), 6, &edgesV[0][0]);
+	glUniform2fv(glGetUniformLocation(program, "skyUVCorners"), 6, &uvCorners[0][0]);
+	glUniform2fv(glGetUniformLocation(program, "skyUVEdgesU"), 6, &uvEdgesU[0][0]);
+	glUniform2fv(glGetUniformLocation(program, "skyUVEdgesV"), 6, &uvEdgesV[0][0]);
+	glUniform3fv(glGetUniformLocation(program, "skyShift"), 1, &kSkylineShift[0]);
+	glUniform1f(glGetUniformLocation(program, "skyBrightness"), kSkyBrightness);
+	glUniform1f(glGetUniformLocation(program, "waterReflectance"), kWaterReflectance);
+	glUniform1i(glGetUniformLocation(program, "skySampler"), 2);
+}
+
 // A glTF image (already decoded by tinygltf) as a path tracer texture
 static CpuImage imageFromGltf(const tinygltf::Image &image) {
 	CpuImage result;
@@ -1903,6 +1928,7 @@ int main(void)
 	const std::vector<glm::vec3> lamps = lampCentres(mushrooms.lampLights);
 	ShadowMap capShadow;
 	capShadow.initialize(kCapShadowMapSize);
+	setSkyReflection(ground.programID, skybox);
 
 	// The ground and mushrooms are path traced on the CPU (texture 0 = mushrooms); OpenGL draws
 	// the sky behind them and the character on top
@@ -2048,6 +2074,12 @@ int main(void)
 		capShadow.endDepthPass(framebufferWidth, framebufferHeight);
 
 		for (GLuint program : {mushrooms.programID, ground.programID}) setFrameLights(program, sceneCapLight, capLightMatrix);
+		glm::vec3 sceneCamera(worldToScene * glm::vec4(kEyeCenter, 1.0f));
+		glUseProgram(ground.programID);
+		glUniform3fv(glGetUniformLocation(ground.programID, "cameraPosition"), 1, &sceneCamera[0]);
+		glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D, skybox.textureID);
+		glActiveTexture(GL_TEXTURE0);
 		const glm::vec3 groundCentre(0.0f, 0.0f, -0.5f * kTileSize);   // a tile spans z in [-kTileSize, 0]
 		for (int i = -kTileCopies; i <= kTileCopies; ++i) {
 			for (int k = -kTileCopies; k <= kTileCopies; ++k) {
@@ -2087,7 +2119,7 @@ int main(void)
 		++fpsFrames;
 		if (now - fpsTimer >= 1.0) {
 			float fps = float(fpsFrames / (now - fpsTimer));
-			std::string title = std::string(kWindowTitle) + (usePathTracing ? " | path traced | " : " | OpenGL | ") +
+			std::string title = std::string(kWindowTitle) + (usePathTracing ? " | ray traced + path traced | " : " | OpenGL | ") +
 				std::to_string(int(fps + 0.5f)) + " FPS";
 			glfwSetWindowTitle(window, title.c_str());
 			fpsTimer = now;
