@@ -9,6 +9,7 @@ out vec3 finalColor;
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
 uniform sampler2D textureSampler;
+uniform bool depthPass;   // drawing into the cap light's shadow map
 
 // Lamp mushroom lights; each intensity already includes how much of the lamp the character can
 // see (tested with traced shadow rays). They fade out by lampRange.
@@ -25,6 +26,10 @@ void main()
 	vec4 texel = texture(textureSampler, uv);
 	if (texel.a < 0.5)
 		discard;
+	if (depthPass) {
+		finalColor = vec3(0.0);
+		return;
+	}
 	// Texture is sRGB; lighting is done in linear space
 	vec3 baseColor = pow(texel.rgb, vec3(2.2));
 

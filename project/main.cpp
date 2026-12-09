@@ -316,6 +316,58 @@ struct Ground {
 	}
 };
 
+// Depth seen from a light, for shadow mapping (as in Lab 3); read from texture unit 1
+struct ShadowMap {
+	GLuint framebufferID = 0;
+	GLuint depthTextureID = 0;
+	int size = 0;
+
+	void initialize(int mapSize) {
+		size = mapSize;
+		glGenTextures(1, &depthTextureID);
+		glBindTexture(GL_TEXTURE_2D, depthTextureID);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+		glGenFramebuffers(1, &framebufferID);
+		glBindFramebuffer(GL_FRAMEBUFFER, framebufferID);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTextureID, 0);
+		glDrawBuffer(GL_NONE);
+		glReadBuffer(GL_NONE);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			std::cerr << "Shadow map framebuffer is incomplete." << std::endl;
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	// Draw the shadow casters after this, then call endDepthPass
+	void beginDepthPass() {
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, 0);   // not read while it is drawn into
+		glActiveTexture(GL_TEXTURE0);
+		glBindFramebuffer(GL_FRAMEBUFFER, framebufferID);
+		glViewport(0, 0, size, size);
+		glClear(GL_DEPTH_BUFFER_BIT);
+	}
+
+	// Back to the window, with the map on texture unit 1
+	void endDepthPass(int width, int height) {
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glViewport(0, 0, width, height);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, depthTextureID);
+		glActiveTexture(GL_TEXTURE0);
+	}
+
+	void cleanup() {
+		glDeleteFramebuffers(1, &framebufferID);
+		glDeleteTextures(1, &depthTextureID);
+	}
+};
+
 
 // Skinned bot is centred at about (0, 32, 0)
 static const glm::vec3 botCentre(0.0f, 32.0f, 0.0f);
@@ -334,6 +386,9 @@ static const float kLightRange = 100.0f;   // path tracer: the light fades out b
 static const glm::vec3 kSkylineShift(0.0f, 0.5f, 0.0f);   // must match skylineShift in box.vert
 static const float kSkyBrightness = 0.4f;                  // must match box.frag
 static const float kCapLightClearance = 30.0f;   // path tracer: the head and cap around the light cast no shadow from it
+// OpenGL: the cap light's shadow map looks straight down from it
+static const int kCapShadowMapSize = 2048;
+static const float kCapShadowFoV = 150.0f;
 
 // Run speed: 1.0 = original mocap speed. Hold W to run; double-tap W and hold to sprint.
 static const float normalRunSpeed = 2.5f;
@@ -1745,12 +1800,19 @@ static void setLightConstants(GLuint program) {
 	glUniform1f(glGetUniformLocation(program, "lightRange"), kLightRange);
 	glUniform3fv(glGetUniformLocation(program, "lampIntensity"), 1, &kLampLightIntensity[0]);
 	glUniform1f(glGetUniformLocation(program, "lampRange"), kLampLightRange);
+	glUniform1i(glGetUniformLocation(program, "shadowMap"), 1);
 }
 
-// This frame's cap light (scene space)
-static void setFrameLights(GLuint program, const glm::vec3 &capLight) {
+// This frame's cap light and its shadow map's light matrix (scene space)
+static void setFrameLights(GLuint program, const glm::vec3 &capLight, const glm::mat4 &lightMatrix) {
 	glUseProgram(program);
 	glUniform3fv(glGetUniformLocation(program, "lightPosition"), 1, &capLight[0]);
+	glUniformMatrix4fv(glGetUniformLocation(program, "lightMatrix"), 1, GL_FALSE, &lightMatrix[0][0]);
+}
+
+static void setDepthPass(GLuint program, bool depthPass) {
+	glUseProgram(program);
+	glUniform1i(glGetUniformLocation(program, "depthPass"), depthPass);
 }
 
 // The lamps that reach tile copy `offset` (from it and its neighbours); `lightingOffset` is where
@@ -1839,6 +1901,8 @@ int main(void)
 	// OpenGL lights, with the same ranges as the path tracer's
 	for (GLuint program : {mushrooms.programID, ground.programID}) setLightConstants(program);
 	const std::vector<glm::vec3> lamps = lampCentres(mushrooms.lampLights);
+	ShadowMap capShadow;
+	capShadow.initialize(kCapShadowMapSize);
 
 	// The ground and mushrooms are path traced on the CPU (texture 0 = mushrooms); OpenGL draws
 	// the sky behind them and the character on top
@@ -1978,7 +2042,25 @@ int main(void)
 		} else {
 			// Lit in scene space, as in the path tracer
 			glm::vec3 sceneCapLight(worldToScene * glm::vec4(capLight, 1.0f));
-			for (GLuint program : {mushrooms.programID, ground.programID}) setFrameLights(program, sceneCapLight);
+			// The cap light's shadow map, looking down from it (as in Lab 3). The head and cap are
+			// nearer than kCapLightClearance, so they cast no shadow, as in the path tracer.
+			glm::mat4 capLightMatrix = glm::perspective(glm::radians(kCapShadowFoV), 1.0f, kCapLightClearance, kLightRange) *
+				glm::lookAt(sceneCapLight, sceneCapLight - kUp, glm::vec3(0.0f, 0.0f, -1.0f));
+			capShadow.beginDepthPass();
+			for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, true);
+			for (int i = -kTileCopies; i <= kTileCopies; ++i) {
+				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
+					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
+					if (tileReaches(offset, sceneCapLight, kLightRange)) {
+						mushrooms.render(capLightMatrix * glm::translate(glm::mat4(1.0f), offset));
+					}
+				}
+			}
+			bot.render(capLightMatrix * worldToScene, capLight, kLightIntensity);
+			for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, false);
+			capShadow.endDepthPass(framebufferWidth, framebufferHeight);
+
+			for (GLuint program : {mushrooms.programID, ground.programID}) setFrameLights(program, sceneCapLight, capLightMatrix);
 			const glm::vec3 groundCentre(0.0f, 0.0f, -0.5f * kTileSize);   // a tile spans z in [-kTileSize, 0]
 			for (int i = -kTileCopies; i <= kTileCopies; ++i) {
 				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
@@ -2014,6 +2096,7 @@ int main(void)
 	bot.cleanup();
 	mushrooms.cleanup();
 	ground.cleanup();
+	capShadow.cleanup();
 	display.cleanup();
 	skybox.cleanup();
 	glfwTerminate();
