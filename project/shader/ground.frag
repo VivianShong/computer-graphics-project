@@ -119,6 +119,10 @@ uniform vec2 skyUVEdgesV[6];
 uniform vec3 skyShift;
 uniform float skyBrightness;
 uniform float waterReflectance;   // looking straight down, rising to 1 at grazing angles (Fresnel)
+// Or, with tracedReflections, the path tracer's reflections, one per screen pixel
+uniform bool tracedReflections;
+uniform sampler2D reflectionSampler;
+uniform vec2 viewportSize;
 
 vec3 skyRadiance(vec3 d)
 {
@@ -150,7 +154,9 @@ void main()
 	vec3 view = normalize(worldPosition - cameraPosition);
 	float cosine = max(-dot(view, normal), 0.0);
 	float fresnel = waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0);
-	vec3 v = mix(body, skyRadiance(reflect(view, normal)), fresnel);
+	vec3 reflection = tracedReflections ? texture(reflectionSampler, gl_FragCoord.xy / viewportSize).rgb
+		: skyRadiance(reflect(view, normal));
+	vec3 v = mix(body, reflection, fresnel);
 
 	// Tone mapping
 	v = v / (1.0 + v);

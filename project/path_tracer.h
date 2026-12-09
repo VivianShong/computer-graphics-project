@@ -425,6 +425,21 @@ public:
 		return !occluded(ray, distance);
 	}
 
+	// For OpenGL's water: per pixel, what a mirror at height waterHeight reflects (the sky, the
+	// traced mushrooms and the character; black where the camera ray misses the water). Not
+	// accumulated: each call replaces the last, using all CPU cores. With skipTracedPixels, pixels
+	// fully covered by the path-traced image are left black.
+	void renderWaterReflections(const TraceCamera &camera, float waterHeight, bool skipTracedPixels) {
+		int threadCount = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+		std::vector<std::thread> workers;
+		for (int i = 0; i < threadCount; ++i) {
+			workers.emplace_back(&PathTracer::renderReflectionRows, this, std::cref(camera), waterHeight, skipTracedPixels, i, threadCount);
+		}
+		for (std::thread &worker : workers) worker.join();
+	}
+	// kTraceWidth x kTraceHeight linear HDR colour, bottom row first
+	const std::vector<glm::vec3> &waterReflections() const { return reflections_; }
+
 private:
 	struct Surface {
 		glm::vec3 position, normal, faceNormal, albedo;
@@ -660,6 +675,29 @@ private:
 		}
 	}
 
+	void renderReflectionRows(const TraceCamera &camera, float waterHeight, bool skipTracedPixels, int firstRow, int rowStep) {
+		const glm::vec3 up(0.0f, 1.0f, 0.0f);
+		glm::vec3 right = glm::normalize(glm::cross(camera.forward, camera.up));
+		glm::vec3 cameraUp = glm::cross(right, camera.forward);
+		float tanHalf = std::tan(glm::radians(camera.fovYDegrees) * 0.5f);
+		for (int y = firstRow; y < kTraceHeight; y += rowStep) {
+			for (int x = 0; x < kTraceWidth; ++x) {
+				float px = ((x + 0.5f) / kTraceWidth * 2.0f - 1.0f) * tanHalf * camera.aspect;
+				float py = ((y + 0.5f) / kTraceHeight * 2.0f - 1.0f) * tanHalf;
+				glm::vec3 direction = glm::normalize(camera.forward + right * px + cameraUp * py);
+				float t = (waterHeight - camera.position.y) / direction.y;
+				glm::vec3 c(0.0f);
+				bool traced = skipTracedPixels && image_[y * kTraceWidth + x].a >= 1.0f;
+				if (!traced && direction.y < 0.0f && t > 0.0f) {
+					glm::vec3 point = camera.position + direction * t;
+					c = reflectedColor({point + up * kSurfaceOffset, glm::reflect(direction, up)});
+					if (!(std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b))) c = glm::vec3(0.0f);
+				}
+				reflections_[y * kTraceWidth + x] = c;
+			}
+		}
+	}
+
 	Bvh bvh_;
 	// Tiled part of the scene: one copy, traced at each offset. Lights repeat with the tiles too
 	// (their ranges must be under half a period, so only the nearest copy of each can reach).
@@ -682,6 +720,7 @@ private:
 	std::vector<glm::vec4> image_ = std::vector<glm::vec4>(kTraceWidth * kTraceHeight, glm::vec4(0.0f));
 	std::vector<float> depth_ = std::vector<float>(kTraceWidth * kTraceHeight, 0.0f);
 	int samples_ = 0;
+	std::vector<glm::vec3> reflections_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
 };
 
 #endif

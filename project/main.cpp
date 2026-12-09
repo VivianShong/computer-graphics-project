@@ -484,6 +484,8 @@ static float cameraPitch = 10.0f;             // Up/Down
 
 // P toggles between path tracing and plain OpenGL, for comparison
 static bool usePathTracing = true;
+// R toggles OpenGL's water between ray-traced reflections and the sky only
+static bool useTracedReflections = true;
 
 // Mushroom field: square tiles repeated in every direction, so it never ends and looks the same
 // whichever way the character faces. Boardwalks run along x and along z every kBlockSize,
@@ -1818,6 +1820,9 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	if (key == GLFW_KEY_P && action == GLFW_PRESS)
 		usePathTracing = !usePathTracing;
 
+	if (key == GLFW_KEY_R && action == GLFW_PRESS)
+		useTracedReflections = !useTracedReflections;
+
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
 }
@@ -2061,6 +2066,15 @@ int main(void)
 
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
+	// Traced reflections for OpenGL's water (texture unit 4)
+	GLuint reflectionTextureID = 0;
+	glGenTextures(1, &reflectionTextureID);
+	TraceDisplay::setupTexture(reflectionTextureID, GL_LINEAR);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kTraceWidth, kTraceHeight, 0, GL_RGB, GL_FLOAT, tracer.waterReflections().data());
+	glUseProgram(ground.programID);
+	glUniform1i(glGetUniformLocation(ground.programID, "reflectionSampler"), 4);
+	bool reflectionsOutOfDate = true;
+	bool reflectionsForPathTracing = true;   // which mode they were traced for
 	float tracedYaw = cameraYaw, tracedPitch = cameraPitch;
 	float tracedAspect = 0.0f;
 	std::vector<glm::vec3> lampPositions, lampIntensities;
@@ -2143,6 +2157,7 @@ int main(void)
 			tracedYaw = cameraYaw;
 			tracedPitch = cameraPitch;
 			tracedAspect = aspect;
+			reflectionsOutOfDate = true;
 		}
 		// The light moves with the character's head, and the mushrooms move when running: old
 		// samples are out of date
@@ -2154,6 +2169,7 @@ int main(void)
 			tracer.setLight(glm::vec3(worldToScene * glm::vec4(capLight, 1.0f)), kLightIntensity, kLightRange);
 			tracer.reset();
 			characterMoved = true;
+			reflectionsOutOfDate = true;
 		}
 		glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
 		glm::mat4 viewMatrix = glm::lookAt(kEyeCenter, kEyeCenter + viewDirection, kUp);
@@ -2211,8 +2227,42 @@ int main(void)
 
 		for (GLuint program : {mushrooms.programID, ground.programID}) setFrameLights(program, sceneCapLight, capLightMatrix);
 		glm::vec3 sceneCamera(worldToScene * glm::vec4(kEyeCenter, 1.0f));
+		TraceCamera camera = {sceneCamera, glm::vec3(worldToSceneRotation * glm::vec4(viewDirection, 0.0f)), kUp, kFoV, aspect};
+		// The character's shadow (and reflection): its mesh, skinned on the CPU, in the tracer's
+		// (scene) space
+		auto updateTracedCharacter = [&]() {
+			if (characterMoved) {
+				tracer.setCharacter(bot.tracedTriangles(worldToScene, 1), kCapLightClearance);
+				characterMoved = false;
+			}
+		};
+		if (usePathTracing) {
+			updateTracedCharacter();
+			tracer.renderFrame(camera);
+		}
+		// The OpenGL water's reflections are ray traced too (unless R turned them off), only after
+		// something changed. With path tracing, only where the traced image doesn't cover the water.
+		bool tracedReflections = useTracedReflections;
+		if (!tracedReflections || usePathTracing != reflectionsForPathTracing) {
+			reflectionsOutOfDate = true;
+		}
+		if (tracedReflections && reflectionsOutOfDate) {
+			updateTracedCharacter();
+			tracer.renderWaterReflections(camera, kGroundHeight, usePathTracing);
+			reflectionsForPathTracing = usePathTracing;
+			glBindTexture(GL_TEXTURE_2D, reflectionTextureID);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kTraceWidth, kTraceHeight, 0, GL_RGB, GL_FLOAT,
+				tracer.waterReflections().data());
+			reflectionsOutOfDate = false;
+		}
+		glActiveTexture(GL_TEXTURE4);
+		glBindTexture(GL_TEXTURE_2D, reflectionTextureID);
+		glActiveTexture(GL_TEXTURE0);
+		glm::vec2 viewportSize(framebufferWidth, framebufferHeight);
 		glUseProgram(ground.programID);
 		glUniform3fv(glGetUniformLocation(ground.programID, "cameraPosition"), 1, &sceneCamera[0]);
+		glUniform1i(glGetUniformLocation(ground.programID, "tracedReflections"), tracedReflections);
+		glUniform2fv(glGetUniformLocation(ground.programID, "viewportSize"), 1, &viewportSize[0]);
 		glActiveTexture(GL_TEXTURE2);
 		glBindTexture(GL_TEXTURE_2D, skybox.textureID);
 		glActiveTexture(GL_TEXTURE0);
@@ -2234,14 +2284,6 @@ int main(void)
 		if (usePathTracing) {
 			// Traced ground and mushrooms over the sky and the far OpenGL tiles; they write depth, so
 			// mushrooms in front of the character hide it
-			TraceCamera camera = {glm::vec3(worldToScene * glm::vec4(kEyeCenter, 1.0f)),
-				glm::vec3(worldToSceneRotation * glm::vec4(viewDirection, 0.0f)), kUp, kFoV, aspect};
-			// The character's shadow: its mesh, skinned on the CPU, in the tracer's (scene) space
-			if (characterMoved) {
-				tracer.setCharacter(bot.tracedTriangles(worldToScene, 1), kCapLightClearance);
-				characterMoved = false;
-			}
-			tracer.renderFrame(camera);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		}
 		glm::vec3 head(worldToScene * glm::vec4(bot.jointWorldPosition("Head"), 1.0f));
@@ -2255,8 +2297,8 @@ int main(void)
 		++fpsFrames;
 		if (now - fpsTimer >= 1.0) {
 			float fps = float(fpsFrames / (now - fpsTimer));
-			std::string title = std::string(kWindowTitle) + (usePathTracing ? " | ray traced + path traced | " : " | OpenGL | ") +
-				std::to_string(int(fps + 0.5f)) + " FPS";
+			std::string mode = usePathTracing ? "ray traced + path traced" : useTracedReflections ? "OpenGL + ray traced" : "OpenGL";
+			std::string title = std::string(kWindowTitle) + " | " + mode + " | " + std::to_string(int(fps + 0.5f)) + " FPS";
 			glfwSetWindowTitle(window, title.c_str());
 			fpsTimer = now;
 			fpsFrames = 0;
@@ -2268,6 +2310,7 @@ int main(void)
 	mushrooms.cleanup();
 	ground.cleanup();
 	capShadow.cleanup();
+	glDeleteTextures(1, &reflectionTextureID);
 	lampShadows.cleanup();
 	display.cleanup();
 	skybox.cleanup();
