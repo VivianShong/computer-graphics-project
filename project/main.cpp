@@ -1776,6 +1776,25 @@ static void setSkyReflection(GLuint program, const Skybox &skybox) {
 	glUniform1i(glGetUniformLocation(program, "skySampler"), 2);
 }
 
+// What display.frag needs to ripple the traced water: the tracer's water reflections and its
+// camera (to find where each pixel meets the water)
+static void setDisplayRipples(TraceDisplay &display, const PathTracer &tracer, const TraceCamera &camera, float time) {
+	display.uploadWater(tracer.water(), kTraceWidth, kTraceHeight);
+	glm::vec3 right = glm::normalize(glm::cross(camera.forward, camera.up));
+	glm::vec3 up = glm::cross(right, camera.forward);
+	GLuint program = display.programID;
+	glUseProgram(program);
+	glUniform1f(glGetUniformLocation(program, "time"), time);
+	glUniform1f(glGetUniformLocation(program, "waterHeight"), kGroundHeight);
+	glUniform1f(glGetUniformLocation(program, "waterReflectance"), kWaterReflectance);
+	glUniform3fv(glGetUniformLocation(program, "cameraPosition"), 1, &camera.position[0]);
+	glUniform3fv(glGetUniformLocation(program, "cameraForward"), 1, &camera.forward[0]);
+	glUniform3fv(glGetUniformLocation(program, "cameraRight"), 1, &right[0]);
+	glUniform3fv(glGetUniformLocation(program, "cameraUp"), 1, &up[0]);
+	glUniform1f(glGetUniformLocation(program, "tanHalfFov"), std::tan(glm::radians(camera.fovYDegrees) * 0.5f));
+	glUniform1f(glGetUniformLocation(program, "aspect"), camera.aspect);
+}
+
 // A glTF image (already decoded by tinygltf) as a path tracer texture
 static CpuImage imageFromGltf(const tinygltf::Image &image) {
 	CpuImage result;
@@ -2263,6 +2282,7 @@ int main(void)
 		glUniform3fv(glGetUniformLocation(ground.programID, "cameraPosition"), 1, &sceneCamera[0]);
 		glUniform1i(glGetUniformLocation(ground.programID, "tracedReflections"), tracedReflections);
 		glUniform2fv(glGetUniformLocation(ground.programID, "viewportSize"), 1, &viewportSize[0]);
+		glUniform1f(glGetUniformLocation(ground.programID, "time"), float(now));
 		glActiveTexture(GL_TEXTURE2);
 		glBindTexture(GL_TEXTURE_2D, skybox.textureID);
 		glActiveTexture(GL_TEXTURE0);
@@ -2284,6 +2304,7 @@ int main(void)
 		if (usePathTracing) {
 			// Traced ground and mushrooms over the sky and the far OpenGL tiles; they write depth, so
 			// mushrooms in front of the character hide it
+			setDisplayRipples(display, tracer, camera, float(now));
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		}
 		glm::vec3 head(worldToScene * glm::vec4(bot.jointWorldPosition("Head"), 1.0f));

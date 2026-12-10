@@ -146,15 +146,36 @@ vec3 skyRadiance(vec3 d)
 }
 
 const vec3 baseColor = vec3(0, 0.2, 0.9);
-const vec3 normal = vec3(0.0, 1.0, 0.0);
+
+// Ripples: the flat surface's normal tilted by a few moving sine waves (no extra geometry)
+uniform float time;
+const int kWaveCount = 4;
+const vec2 waveDirections[kWaveCount] = vec2[](vec2(1.0, 0.0), vec2(0.6, 0.8), vec2(-0.7, 0.7), vec2(-0.2, -1.0));
+const float waveLengths[kWaveCount] = float[](70.0, 43.0, 29.0, 19.0);
+const float waveSpeeds[kWaveCount] = float[](9.0, 7.0, 5.5, 4.0);
+const float waveSlopes[kWaveCount] = float[](0.035, 0.03, 0.025, 0.02);
+// How far (in screen fractions per unit of tilt) the ripples shift the traced reflections
+const float reflectionDistortion = 0.25;
+
+vec3 waterNormal(vec2 xz)
+{
+	vec2 slope = vec2(0.0);
+	for (int i = 0; i < kWaveCount; ++i) {
+		float k = 2.0 * pi / waveLengths[i];
+		slope += waveDirections[i] * waveSlopes[i] * cos(k * (dot(waveDirections[i], xz) - waveSpeeds[i] * time));
+	}
+	return normalize(vec3(-slope.x, 1.0, -slope.y));
+}
 
 void main()
 {
+	vec3 normal = waterNormal(worldPosition.xz);
 	vec3 body = baseColor * (ambientLight + directLight(worldPosition, normal));
 	vec3 view = normalize(worldPosition - cameraPosition);
 	float cosine = max(-dot(view, normal), 0.0);
 	float fresnel = waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0);
-	vec3 reflection = tracedReflections ? texture(reflectionSampler, gl_FragCoord.xy / viewportSize).rgb
+	vec2 reflectionUV = gl_FragCoord.xy / viewportSize + normal.xz * reflectionDistortion;
+	vec3 reflection = tracedReflections ? texture(reflectionSampler, clamp(reflectionUV, 0.0, 1.0)).rgb
 		: skyRadiance(reflect(view, normal));
 	vec3 v = mix(body, reflection, fresnel);
 
