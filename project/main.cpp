@@ -526,6 +526,7 @@ static const float kCharacterLampRange = 300.0f;
 static const int kMaxCharacterLamps = 8;       // must match kMaxLamps in bot.frag
 // OpenGL lamp lights on the mushrooms and ground: the same rings as the path tracer's
 static const int kMaxTileLamps = 16;           // must match kMaxLamps in mushroom.frag and ground.frag
+static const size_t kMaxDisplayLamps = 8;      // must match kMaxLamps in display.frag (one tile's lamp lights)
 static const float kTileOverhang = 60.0f;      // mushrooms can stick out this far past their tile
 // OpenGL: shadow maps for the ring lights of the lamps nearest the character, looking down from them
 static const int kShadowedLamps = 4;
@@ -1772,14 +1773,28 @@ static void setSkyReflection(GLuint program, const Skybox &skybox) {
 	glUniform2fv(glGetUniformLocation(program, "skyUVEdgesV"), 6, &uvEdgesV[0][0]);
 	glUniform3fv(glGetUniformLocation(program, "skyShift"), 1, &kSkylineShift[0]);
 	glUniform1f(glGetUniformLocation(program, "skyBrightness"), kSkyBrightness);
-	glUniform1f(glGetUniformLocation(program, "waterReflectance"), kWaterReflectance);
 	glUniform1i(glGetUniformLocation(program, "skySampler"), 2);
 }
 
-// What display.frag needs to ripple the traced water: the tracer's water reflections and its
-// camera (to find where each pixel meets the water)
-static void setDisplayRipples(TraceDisplay &display, const PathTracer &tracer, const TraceCamera &camera, float time) {
-	display.uploadWater(tracer.water(), kTraceWidth, kTraceHeight);
+// The water's look, shared by ground.frag and display.frag (constants in path_tracer.h)
+static void setWaterConstants(GLuint program) {
+	glUseProgram(program);
+	glUniform1f(glGetUniformLocation(program, "waterReflectance"), kWaterReflectance);
+	glUniform1f(glGetUniformLocation(program, "waterIor"), kWaterIor);
+	glUniform1f(glGetUniformLocation(program, "seabedDepth"), kSeabedDepth);
+	glUniform3fv(glGetUniformLocation(program, "waterAbsorption"), 1, &kWaterAbsorption[0]);
+	glUniform3fv(glGetUniformLocation(program, "waterScatter"), 1, &kWaterScatter[0]);
+	glUniform3fv(glGetUniformLocation(program, "seabedDark"), 1, &kSeabedDark[0]);
+	glUniform3fv(glGetUniformLocation(program, "seabedLight"), 1, &kSeabedLight[0]);
+	glUniform1f(glGetUniformLocation(program, "glintStrength"), kGlintStrength);
+	glUniform1f(glGetUniformLocation(program, "glintShininess"), kGlintShininess);
+}
+
+// What display.frag needs to ripple the traced water: the tracer's water textures, its camera
+// (to find where each pixel meets the water) and the lights (for the glints), in scene space
+static void setDisplayRipples(TraceDisplay &display, const PathTracer &tracer, const TraceCamera &camera, float time,
+	const glm::vec3 &capLight, const std::vector<glm::vec3> &lampLights) {
+	display.uploadWater(tracer.water(), tracer.underwater(), kTraceWidth, kTraceHeight);
 	glm::vec3 right = glm::normalize(glm::cross(camera.forward, camera.up));
 	glm::vec3 up = glm::cross(right, camera.forward);
 	GLuint program = display.programID;
@@ -1793,6 +1808,16 @@ static void setDisplayRipples(TraceDisplay &display, const PathTracer &tracer, c
 	glUniform3fv(glGetUniformLocation(program, "cameraUp"), 1, &up[0]);
 	glUniform1f(glGetUniformLocation(program, "tanHalfFov"), std::tan(glm::radians(camera.fovYDegrees) * 0.5f));
 	glUniform1f(glGetUniformLocation(program, "aspect"), camera.aspect);
+	glUniform3fv(glGetUniformLocation(program, "lightPosition"), 1, &capLight[0]);
+	glUniform3fv(glGetUniformLocation(program, "lightIntensity"), 1, &kLightIntensity[0]);
+	glUniform1f(glGetUniformLocation(program, "lightRange"), kLightRange);
+	GLint lampCount = static_cast<GLint>(std::min<size_t>(lampLights.size(), kMaxDisplayLamps));
+	glUniform1i(glGetUniformLocation(program, "lampCount"), lampCount);
+	if (lampCount > 0) glUniform3fv(glGetUniformLocation(program, "lampPositions"), lampCount, &lampLights[0][0]);
+	glm::vec3 lampIntensity = kLampLightIntensity / float(kLampLightCount);
+	glUniform3fv(glGetUniformLocation(program, "lampIntensity"), 1, &lampIntensity[0]);
+	glUniform1f(glGetUniformLocation(program, "lampRange"), kLampLightRange);
+	glUniform1f(glGetUniformLocation(program, "tileSize"), kTileSize);
 }
 
 // A glTF image (already decoded by tinygltf) as a path tracer texture
@@ -2085,6 +2110,7 @@ int main(void)
 
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
+	for (GLuint program : {ground.programID, display.programID}) setWaterConstants(program);
 	// Traced reflections for OpenGL's water (texture unit 4)
 	GLuint reflectionTextureID = 0;
 	glGenTextures(1, &reflectionTextureID);
@@ -2304,7 +2330,7 @@ int main(void)
 		if (usePathTracing) {
 			// Traced ground and mushrooms over the sky and the far OpenGL tiles; they write depth, so
 			// mushrooms in front of the character hide it
-			setDisplayRipples(display, tracer, camera, float(now));
+			setDisplayRipples(display, tracer, camera, float(now), sceneCapLight, mushrooms.lampLights);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		}
 		glm::vec3 head(worldToScene * glm::vec4(bot.jointWorldPosition("Head"), 1.0f));

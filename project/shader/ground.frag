@@ -98,11 +98,64 @@ float lampShadow(vec3 p, int layer)
 	return 1.0;
 }
 
-vec3 directLight(vec3 p, vec3 N)
+// Under the water (as in path_tracer.h): a sandy seabed seabedDepth down, seen through the
+// rippled surface (refracted). The water absorbs light per unit travelled and scatters some back.
+uniform float waterIor;
+uniform float seabedDepth;
+uniform vec3 waterAbsorption;
+uniform vec3 waterScatter;
+uniform vec3 seabedDark;
+uniform vec3 seabedLight;
+// Glints: sharp highlights of the lights on the rippled surface
+uniform float glintStrength;
+uniform float glintShininess;
+
+const vec3 up = vec3(0.0, 1.0, 0.0);
+
+// Sand ripples and patches (must match seabedAlbedo in path_tracer.h)
+vec3 seabedAlbedo(vec2 xz)
 {
-	vec3 light = pointLight(p, N, lightPosition, lightIntensity, lightRange) * capShadow(p);
+	float ripple = sin(0.35 * xz.x + 1.5 * sin(0.11 * xz.y)) * sin(0.29 * xz.y + 1.2 * sin(0.13 * xz.x));
+	float patches = sin(0.031 * xz.x) * sin(0.027 * xz.y);
+	return mix(seabedDark, seabedLight, clamp(0.5 + 0.35 * ripple + 0.25 * patches, 0.0, 1.0));
+}
+
+vec3 waterTransmittance(float distance)
+{
+	return exp(-waterAbsorption * distance);
+}
+
+// Light from the water around p, as seen along `view`: diffuse light on the surface and on the
+// seabed point below it, and the glint off the rippled surface (normal N). The shadow is tested
+// once, at the surface.
+struct WaterLight {
+	vec3 surface;
+	vec3 seabed;
+	vec3 glint;
+};
+
+void addWaterLight(inout WaterLight light, vec3 p, vec3 N, vec3 view, vec3 seabed,
+	vec3 position, vec3 intensity, float range, float shadow)
+{
+	light.surface += pointLight(p, up, position, intensity, range) * shadow;
+	vec3 seabedToLight = position - seabed;
+	float cosine = seabedToLight.y / length(seabedToLight);
+	light.seabed += pointLight(seabed, up, position, intensity, range) * shadow *
+		waterTransmittance(seabedDepth / max(cosine, 0.1));
+	vec3 toLight = position - p;
+	float distanceSquared = dot(toLight, toLight);
+	float fade = max(1.0 - distanceSquared * distanceSquared / pow(range, 4.0), 0.0);
+	vec3 halfway = normalize(normalize(toLight) - view);
+	light.glint += glintStrength * intensity * pow(max(dot(N, halfway), 0.0), glintShininess) /
+		distanceSquared * fade * fade * shadow;
+}
+
+WaterLight waterLight(vec3 p, vec3 N, vec3 view, vec3 seabed)
+{
+	WaterLight light = WaterLight(vec3(0.0), vec3(0.0), vec3(0.0));
+	addWaterLight(light, p, N, view, seabed, lightPosition, lightIntensity, lightRange, capShadow(p));
 	for (int i = 0; i < lampCount; ++i)
-		light += pointLight(p, N, lampPositions[i], lampIntensity, lampRange) * lampShadow(p, lampShadowLayers[i]);
+		addWaterLight(light, p, N, view, seabed, lampPositions[i], lampIntensity, lampRange, lampShadow(p, lampShadowLayers[i]));
 	return light;
 }
 
@@ -145,8 +198,6 @@ vec3 skyRadiance(vec3 d)
 	return vec3(0.0);
 }
 
-const vec3 baseColor = vec3(0, 0.2, 0.9);
-
 // Ripples: the flat surface's normal tilted by a few moving sine waves (no extra geometry)
 uniform float time;
 const int kWaveCount = 4;
@@ -170,14 +221,20 @@ vec3 waterNormal(vec2 xz)
 void main()
 {
 	vec3 normal = waterNormal(worldPosition.xz);
-	vec3 body = baseColor * (ambientLight + directLight(worldPosition, normal));
 	vec3 view = normalize(worldPosition - cameraPosition);
+	vec3 refracted = refract(view, normal, 1.0 / waterIor);
+	float pathLength = seabedDepth / max(-refracted.y, 1e-3);
+	vec3 seabed = worldPosition + refracted * pathLength;
+	WaterLight light = waterLight(worldPosition, normal, view, seabed);
+	vec3 through = waterTransmittance(pathLength);
+	vec3 under = seabedAlbedo(seabed.xz) * (ambientLight * waterTransmittance(seabedDepth) + light.seabed) * through +
+		waterScatter * (ambientLight + light.surface) * (1.0 - through);
 	float cosine = max(-dot(view, normal), 0.0);
 	float fresnel = waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0);
 	vec2 reflectionUV = gl_FragCoord.xy / viewportSize + normal.xz * reflectionDistortion;
 	vec3 reflection = tracedReflections ? texture(reflectionSampler, clamp(reflectionUV, 0.0, 1.0)).rgb
 		: skyRadiance(reflect(view, normal));
-	vec3 v = mix(body, reflection, fresnel);
+	vec3 v = mix(under, reflection, fresnel) + light.glint;
 
 	// Tone mapping
 	v = v / (1.0 + v);

@@ -26,8 +26,19 @@ static const int kBounceSamples = 3;       // bounce paths averaged per pixel ea
 static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
 static const float kAmbientLight = 0.1f;   // same global ambient as the OpenGL shaders
 static const float kGlowStrength = 0.15f;  // glowing caps, as glowStrength in mushroom.frag
-static const float kWaterReflectance = 0.5f;   // water's reflection looking straight down (real water: 0.02),
+static const float kWaterReflectance = 0.02f;  // water's reflection looking straight down (real water: 0.02),
                                                // rising to 1 at grazing angles (Fresnel)
+// Under the water: a sandy seabed kSeabedDepth down, seen through the surface (refracted). The
+// water absorbs light per unit travelled (red most) and scatters some back in its own colour.
+static const float kWaterIor = 1.33f;
+static const float kSeabedDepth = 20.0f;
+static const glm::vec3 kWaterAbsorption(0.06f, 0.025f, 0.015f);
+static const glm::vec3 kWaterScatter(0.02f, 0.12f, 0.18f);   // linear
+static const glm::vec3 kSeabedDark(0.22f, 0.17f, 0.1f);      // linear sand colours
+static const glm::vec3 kSeabedLight(0.55f, 0.45f, 0.28f);
+// Glints: sharp highlights of the lights on the rippled surface (added by the shaders)
+static const float kGlintStrength = 0.5f;
+static const float kGlintShininess = 300.0f;
 static const float kRayMin = 0.01f;        // ignore hits closer than this
 static const float kSurfaceOffset = 0.05f; // new rays start this far off the surface
 static const float kPi = 3.14159265f;
@@ -310,6 +321,18 @@ struct CpuImage {
 	}
 };
 
+// Sand ripples and patches on the seabed (must match seabedAlbedo in ground.frag)
+static glm::vec3 seabedAlbedo(glm::vec2 xz) {
+	float ripple = std::sin(0.35f * xz.x + 1.5f * std::sin(0.11f * xz.y)) * std::sin(0.29f * xz.y + 1.2f * std::sin(0.13f * xz.x));
+	float patches = std::sin(0.031f * xz.x) * std::sin(0.027f * xz.y);
+	return glm::mix(kSeabedDark, kSeabedLight, glm::clamp(0.5f + 0.35f * ripple + 0.25f * patches, 0.0f, 1.0f));
+}
+
+// Fraction of light left after travelling `distance` through the water
+static glm::vec3 waterTransmittance(float distance) {
+	return glm::exp(-kWaterAbsorption * distance);
+}
+
 // One face of the sky cube: a corner, its two edges, and the matching texture coordinates
 struct SkyFace {
 	glm::vec3 corner, edgeU, edgeV;
@@ -393,6 +416,7 @@ public:
 		std::fill(sum_.begin(), sum_.end(), glm::vec4(0.0f));
 		std::fill(depthSum_.begin(), depthSum_.end(), 0.0f);
 		std::fill(waterSum_.begin(), waterSum_.end(), glm::vec4(0.0f));
+		std::fill(underSum_.begin(), underSum_.end(), glm::vec3(0.0f));
 		samples_ = 0;
 	}
 
@@ -411,6 +435,7 @@ public:
 			depth_[i] = traced > 0.0f ? depthSum_[i] / traced : 0.0f;
 			float water = waterSum_[i].a;
 			water_[i] = water > 0.0f ? glm::vec4(glm::vec3(waterSum_[i]) / water, water / traced) : glm::vec4(0.0f);
+			under_[i] = water > 0.0f ? underSum_[i] / water : glm::vec3(0.0f);
 		}
 	}
 
@@ -422,6 +447,8 @@ public:
 	// Per pixel: rgb = average flat-water reflection, a = fraction of the traced samples that hit
 	// the water (display.frag ripples the reflection with it)
 	const std::vector<glm::vec4> &water() const { return water_; }
+	// Per pixel: average of what is seen through the flat water (the seabed and the water's colour)
+	const std::vector<glm::vec3> &underwater() const { return under_; }
 
 	// Shadow ray through the traced scene: true if nothing is between the two points
 	bool visible(const glm::vec3 &from, const glm::vec3 &to) const {
@@ -447,6 +474,12 @@ public:
 	const std::vector<glm::vec3> &waterReflections() const { return reflections_; }
 
 private:
+	struct WaterSample {
+		bool hit = false;
+		glm::vec3 reflection = glm::vec3(0.0f);   // what the flat mirror shows
+		glm::vec3 under = glm::vec3(0.0f);        // what is seen through the flat surface
+	};
+
 	struct Surface {
 		glm::vec3 position, normal, faceNormal, albedo;
 		float glow = 0.0f;
@@ -539,15 +572,57 @@ private:
 		return glm::vec3(0.0f);
 	}
 
-	// Calm water: a mirror, mixed by Fresnel (Schlick) with its own colour lit directly
-	// reflection is set to what the mirror shows, before mixing
-	glm::vec3 waterColor(const Ray &ray, const Surface &s, glm::vec3 &reflection) const {
-		glm::vec3 body = s.albedo * kAmbientLight + directLightAll(s);
+	// Flat water: a mirror, mixed by Fresnel (Schlick) with what is seen through it. reflection
+	// and under are set to the two parts, before mixing (display.frag ripples them).
+	glm::vec3 waterColor(const Ray &ray, const Surface &s, glm::vec3 &reflection, glm::vec3 &under) const {
+		under = underwaterColor(ray.direction, s);
 		float cosine = std::max(-glm::dot(ray.direction, s.normal), 0.0f);
 		float fresnel = kWaterReflectance + (1.0f - kWaterReflectance) * std::pow(1.0f - cosine, 5.0f);
 		Ray reflected = {s.position + s.faceNormal * kSurfaceOffset, glm::reflect(ray.direction, s.normal)};
 		reflection = reflectedColor(reflected);
-		return glm::mix(body, reflection, fresnel);
+		return glm::mix(under, reflection, fresnel);
+	}
+
+	// Seen through the flat surface at s: the seabed (refracted), dimmed by the water, plus the
+	// light the water scatters back. Each light's shadow is tested once, at the surface.
+	glm::vec3 underwaterColor(const glm::vec3 &direction, const Surface &s) const {
+		glm::vec3 refracted = glm::refract(direction, glm::vec3(0.0f, 1.0f, 0.0f), 1.0f / kWaterIor);
+		float pathLength = kSeabedDepth / std::max(-refracted.y, 1e-3f);
+		glm::vec3 seabed = s.position + refracted * pathLength;
+		glm::vec3 surfaceLight(kAmbientLight);
+		glm::vec3 seabedLight = kAmbientLight * waterTransmittance(kSeabedDepth);
+		for (const PointLight &light : lights_) addWaterLight(light, s.position, seabed, surfaceLight, seabedLight);
+		glm::vec3 through = waterTransmittance(pathLength);
+		return seabedAlbedo(glm::vec2(seabed.x, seabed.z)) * seabedLight * through +
+			kWaterScatter * surfaceLight * (glm::vec3(1.0f) - through);
+	}
+
+	// One light's diffuse light on the water surface at p and on the seabed below it, if nothing
+	// is between p and the light. On the way down to the seabed the water absorbs some of it.
+	void addWaterLight(const PointLight &light, const glm::vec3 &p, const glm::vec3 &seabed,
+		glm::vec3 &surfaceLight, glm::vec3 &seabedLight) const {
+		glm::vec3 position = nearestCopy(light.position, p);
+		glm::vec3 toLight = position - p;
+		float distance2 = glm::dot(toLight, toLight), distance = std::sqrt(distance2);
+		if (distance >= light.range || toLight.y <= 0.0f) return;
+		glm::vec3 wi = toLight / distance;
+		Ray shadow = {p + glm::vec3(0.0f, kSurfaceOffset, 0.0f), wi};
+		if (occluded(shadow, distance)) return;
+		float characterMaxT = &light == &lights_[0] ? distance - capLightClearance_ : distance;
+		if (characterBlocks(shadow, characterMaxT)) return;
+		surfaceLight += diffuseLight(light, toLight);
+		glm::vec3 seabedToLight = position - seabed;
+		float cosine = seabedToLight.y / glm::length(seabedToLight);
+		seabedLight += diffuseLight(light, seabedToLight) * waterTransmittance(kSeabedDepth / std::max(cosine, 0.1f));
+	}
+
+	// Lambertian light from a point light on an upward-facing point toLight away (brdf = 1 / pi),
+	// fading out by its range as in ground.frag
+	static glm::vec3 diffuseLight(const PointLight &light, const glm::vec3 &toLight) {
+		float distance2 = glm::dot(toLight, toLight);
+		float fade = std::max(1.0f - distance2 * distance2 / std::pow(light.range, 4.0f), 0.0f);
+		float cosine = std::max(toLight.y / std::sqrt(distance2), 0.0f);
+		return light.intensity / kPi * cosine / distance2 * (fade * fade);
 	}
 
 	// What a reflection shows: the sky, the character, or a surface with direct light only
@@ -648,18 +723,16 @@ private:
 	// Direct light at the first hit, plus bounced light averaged over several random paths,
 	// so surfaces lit mostly by bounced light are less noisy
 	// distance is set to how far away the surface is, or -1 where the sky is seen (OpenGL draws it)
-	// water: rgb = the water's reflection and a = 1 where the ray hits the water, else 0
-	glm::vec3 tracePath(Ray ray, unsigned int &rng, float &distance, glm::vec4 &water) const {
+	// water: what the water shows where the ray hits it (hit = false elsewhere)
+	glm::vec3 tracePath(Ray ray, unsigned int &rng, float &distance, WaterSample &water) const {
 		Surface s;
 		distance = -1.0f;
-		water = glm::vec4(0.0f);
+		water = WaterSample();
 		if (!traceClosest(ray, s)) return glm::vec3(0.0f);
 		distance = glm::length(s.position - ray.origin);
 		if (s.water) {                                                        // no bounces: the reflection is enough
-			glm::vec3 reflection;
-			glm::vec3 c = waterColor(ray, s, reflection);
-			water = glm::vec4(reflection, 1.0f);
-			return c;
+			water.hit = true;
+			return waterColor(ray, s, water.reflection, water.under);
 		}
 		glm::vec3 ambient = s.albedo * (kAmbientLight + s.glow * kGlowStrength);   // with its own glow
 		if (!inLightRange(s.position)) return ambient;                        // out of the light's reach
@@ -682,11 +755,14 @@ private:
 				float py = ((y + random01(rng)) / kTraceHeight * 2.0f - 1.0f) * tanHalf;
 				Ray ray = {camera.position, glm::normalize(camera.forward + right * px + up * py)};
 				float distance;
-				glm::vec4 water;
+				WaterSample water;
 				glm::vec3 c = tracePath(ray, rng, distance, water);
 				if (distance < 0.0f || !(std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b))) continue;
 				sum_[y * kTraceWidth + x] += glm::vec4(c, 1.0f);
-				waterSum_[y * kTraceWidth + x] += water;
+				if (water.hit) {
+					waterSum_[y * kTraceWidth + x] += glm::vec4(water.reflection, 1.0f);
+					underSum_[y * kTraceWidth + x] += water.under;
+				}
 				depthSum_[y * kTraceWidth + x] += distance * glm::dot(ray.direction, camera.forward);
 			}
 		}
@@ -739,6 +815,8 @@ private:
 	// Per pixel: summed water reflection (rgb) and number of samples that hit the water (a)
 	std::vector<glm::vec4> waterSum_ = std::vector<glm::vec4>(kTraceWidth * kTraceHeight, glm::vec4(0.0f));
 	std::vector<glm::vec4> water_ = std::vector<glm::vec4>(kTraceWidth * kTraceHeight, glm::vec4(0.0f));
+	std::vector<glm::vec3> underSum_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
+	std::vector<glm::vec3> under_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
 	int samples_ = 0;
 	std::vector<glm::vec3> reflections_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
 };

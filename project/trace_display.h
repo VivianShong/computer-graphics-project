@@ -13,6 +13,7 @@ struct TraceDisplay {
 	GLuint textureID = 0;
 	GLuint depthTextureID = 0;
 	GLuint waterTextureID = 0;   // texture unit 5
+	GLuint underTextureID = 0;   // texture unit 6
 	GLuint vertexArrayID = 0;
 	GLuint programID = 0;
 	GLint textureSamplerID = -1;
@@ -36,6 +37,8 @@ struct TraceDisplay {
 		setupTexture(depthTextureID, GL_NEAREST);
 		glGenTextures(1, &waterTextureID);
 		setupTexture(waterTextureID, GL_LINEAR);
+		glGenTextures(1, &underTextureID);
+		setupTexture(underTextureID, GL_LINEAR);
 		// The vertex shader makes a full-screen triangle from gl_VertexID, so no buffers are needed
 		glGenVertexArrays(1, &vertexArrayID);
 		programID = LoadShadersFromFile(vertPath, fragPath);
@@ -47,6 +50,7 @@ struct TraceDisplay {
 		depthSamplerID = glGetUniformLocation(programID, "depthSampler");
 		glUseProgram(programID);
 		glUniform1i(glGetUniformLocation(programID, "waterSampler"), 5);
+		glUniform1i(glGetUniformLocation(programID, "underSampler"), 6);
 		zNearID = glGetUniformLocation(programID, "zNear");
 		zFarID = glGetUniformLocation(programID, "zFar");
 	}
@@ -77,17 +81,22 @@ struct TraceDisplay {
 		glDisable(GL_BLEND);
 	}
 
-	// The path tracer's water reflections and coverage (PathTracer::water()), for the ripples
-	void uploadWater(const std::vector<glm::vec4> &water, int width, int height) {
+	// The path tracer's water reflections and coverage (PathTracer::water()) and what is seen
+	// through the water (PathTracer::underwater()), for the ripples
+	void uploadWater(const std::vector<glm::vec4> &water, const std::vector<glm::vec3> &under, int width, int height) {
 		glActiveTexture(GL_TEXTURE5);
 		glBindTexture(GL_TEXTURE_2D, waterTextureID);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, width, height, 0, GL_RGBA, GL_FLOAT, water.data());
+		glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D, underTextureID);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, width, height, 0, GL_RGB, GL_FLOAT, under.data());
 		glActiveTexture(GL_TEXTURE0);
 	}
 
 	void cleanup() {
 		glDeleteTextures(1, &textureID);
 		glDeleteTextures(1, &waterTextureID);
+		glDeleteTextures(1, &underTextureID);
 		glDeleteTextures(1, &depthTextureID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteProgram(programID);
