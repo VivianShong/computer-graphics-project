@@ -26,6 +26,7 @@ static const int kBounceSamples = 3;       // bounce paths averaged per pixel ea
 static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
 static const float kAmbientLight = 0.1f;   // same global ambient as the OpenGL shaders
 static const float kGlowStrength = 1.65f;  // glowing caps, as glowStrength in mushroom.frag
+static const int kSpillSize = 128;         // texels across the tile's baked spill map
 static const float kWaterReflectance = 0.02f;  // water's reflection looking straight down (real water: 0.02),
                                                // rising to 1 at grazing angles (Fresnel)
 // Under the water: a sandy seabed kSeabedDepth down, seen through the surface (refracted). The
@@ -368,6 +369,11 @@ public:
 		reset();
 	}
 	// `point` moved by whole tile periods to be as close as possible to `near`
+	// The baked spill map (kSpillSize², repeating with the tile) and the water's height
+	void setSpill(const std::vector<glm::vec3> &map, float waterY) {
+		spill_ = map;
+		waterY_ = waterY;
+	}
 	glm::vec3 nearestCopy(const glm::vec3 &point, const glm::vec3 &near) const {
 		if (tilePeriod_.x <= 0.0f || tilePeriod_.y <= 0.0f) return point;
 		glm::vec3 d = point - near;
@@ -596,8 +602,27 @@ private:
 		glm::vec3 seabedLight = kAmbientLight * waterTransmittance(kSeabedDepth);
 		for (const PointLight &light : lights_) addWaterLight(light, s.position, seabed, surfaceLight, seabedLight);
 		glm::vec3 through = waterTransmittance(pathLength);
-		return seabedAlbedo(glm::vec2(seabed.x, seabed.z)) * seabedLight * through +
+		return 0.26f * spillAt(s.position) + seabedAlbedo(glm::vec2(seabed.x, seabed.z)) * seabedLight * through +
 			kWaterScatter * surfaceLight * (glm::vec3(1.0f) - through);
+	}
+
+	// Glow cast by the mushroom caps onto low surfaces, from the spill map, fading out 58 above the water
+	glm::vec3 spillAt(const glm::vec3 &p) const {
+		if (spill_.empty() || tilePeriod_.x <= 0.0f || p.y > waterY_ + 58.0f) return glm::vec3(0.0f);
+		glm::vec2 uv = glm::fract(glm::vec2(p.x, p.z) / tilePeriod_) * float(kSpillSize) - 0.5f;
+		glm::vec2 f = glm::fract(uv);
+		int x = int(std::floor(uv.x)) + kSpillSize, y = int(std::floor(uv.y)) + kSpillSize;
+		auto row = [&](int j) {
+			int i = (j % kSpillSize) * kSpillSize;
+			return glm::mix(spill_[i + x % kSpillSize], spill_[i + (x + 1) % kSpillSize], f.x);
+		};
+		return glm::mix(row(y), row(y + 1), f.y) * (1.0f - glm::smoothstep(0.0f, 58.0f, p.y - waterY_));
+	}
+
+	// Moonlight from a fixed direction, as in mushroom.frag / bot.frag
+	static glm::vec3 moonlight(const Surface &s) {
+		float cosine = std::max(0.0f, glm::dot(s.normal, glm::normalize(glm::vec3(-0.45f, 0.74f, 0.5f))));
+		return cosine * (s.character ? glm::vec3(0.18f, 0.36f, 0.52f) : glm::vec3(0.07f, 0.22f, 0.32f));
 	}
 
 	// One light's diffuse light on the water surface at p and on the seabed below it, if nothing
@@ -638,12 +663,15 @@ private:
 		Surface hit;
 		if (!traceClosest(ray, hit, true)) return skyRadiance(ray.direction);
 		if (hit.character) return characterColor(hit);
-		return hit.albedo * (kAmbientLight + hit.glow * kGlowStrength) + directLightAll(hit);
+		return hit.albedo * (moonlight(hit) + spillAt(hit.position) + kAmbientLight + hit.glow * kGlowStrength) +
+			directLightAll(hit, true);
 	}
 
 	// The character shaded as bot.frag does: ambient plus each light, unshadowed and not divided by pi
 	glm::vec3 characterColor(const Surface &s) const {
-		glm::vec3 light(kAmbientLight);
+		glm::vec3 light = moonlight(s) + kAmbientLight;
+		glm::vec3 texel = glm::pow(s.albedo, glm::vec3(1.0f / 2.2f));
+		light += glm::smoothstep(0.08f, 0.38f, texel.g - texel.r) * glm::vec3(0.5f, 1.7f, 2.1f);   // cyan cap pigment
 		for (const PointLight &l : lights_) {
 			glm::vec3 toLight = lightPosition(l, s.position) - s.position;
 			float distance2 = std::max(glm::dot(toLight, toLight), 1.0f);
@@ -692,16 +720,33 @@ private:
 	}
 
 	// Every light in range, one shadow ray each: no noise from picking a light (used at the first hit)
-	glm::vec3 directLightAll(const Surface &s) const {
+	// soft: shadows with soft edges, from shadow rays to points 5 either side of each light
+	glm::vec3 directLightAll(const Surface &s, bool soft = false) const {
 		glm::vec3 sum(0.0f);
-		for (const PointLight &light : lights_) sum += lightFrom(light, s);
+		for (const PointLight &light : lights_) {
+			if (!soft) {
+				sum += lightFrom(light, s);
+				continue;
+			}
+			glm::vec3 delta = lightPosition(light, s.position) - s.position;
+			if (glm::dot(delta, delta) > (light.range + 6.0f) * (light.range + 6.0f)) continue;
+			// A lamp already has two lights across its cap, so two offsets each give it four samples
+			glm::vec3 z(0.0f, 0.0f, 5.0f);
+			glm::vec3 pair = lightFrom(light, s, z) + lightFrom(light, s, -z);
+			if (&light == &lights_[0]) {
+				glm::vec3 x(5.0f, 0.0f, 0.0f);
+				sum += 0.25f * (pair + lightFrom(light, s, x) + lightFrom(light, s, -x));
+			} else {
+				sum += 0.5f * pair;
+			}
+		}
 		return sum;
 	}
 
 	// Light from one point light, if nothing is in the way (diffuse surface). It fades
 	// smoothly to zero at the range, so there is no hard edge.
-	glm::vec3 lightFrom(const PointLight &light, const Surface &s) const {
-		glm::vec3 toLight = lightPosition(light, s.position) - s.position;
+	glm::vec3 lightFrom(const PointLight &light, const Surface &s, const glm::vec3 &offset = glm::vec3(0.0f)) const {
+		glm::vec3 toLight = lightPosition(light, s.position) + offset - s.position;
 		float distance2 = glm::dot(toLight, toLight), distance = std::sqrt(distance2);
 		float fade = 1.0f - std::pow(distance / light.range, 4.0f);
 		if (fade <= 0.0f) return glm::vec3(0.0f);
@@ -742,7 +787,7 @@ private:
 			water.hit = true;
 			return waterColor(ray, s, water.reflection, water.under);
 		}
-		glm::vec3 ambient = s.albedo * (kAmbientLight + s.glow * kGlowStrength);   // with its own glow
+		glm::vec3 ambient = s.albedo * (moonlight(s) + spillAt(s.position) + kAmbientLight + s.glow * kGlowStrength);   // with its own glow
 		if (!inLightRange(s.position)) return ambient;                        // out of the light's reach
 		glm::vec3 bounced(0.0f);
 		for (int k = 0; k < kBounceSamples; ++k) {
@@ -811,6 +856,8 @@ private:
 	glm::mat3 skyRotation_ = glm::mat3(1.0f);
 	float capLightClearance_ = 0.0f;
 	glm::vec2 tilePeriod_ = glm::vec2(0.0f);
+	std::vector<glm::vec3> spill_;
+	float waterY_ = 0.0f;
 	std::vector<glm::vec3> tileOffsets_;
 	std::vector<CpuImage> textures_;
 	// lights_[0] is the cap light; the rest are the lamp lights

@@ -1004,8 +1004,25 @@ struct Mushrooms {
 		}
 	}
 
+	// Glow the caps cast onto low surfaces and the water: soft pools baked once into a map of the
+	// tile (repeating with it), used by both the OpenGL shaders and the path tracer
+	std::vector<glm::vec3> spill;
+	GLuint spillTextureID = 0;
+	void bakePool(const glm::vec3 &cap, const Shape &shape) {
+		const int n = kSpillSize;
+		float radius = 19.0f + shape.capRadius * 2.7f;
+		for (int y = 0; y < n; ++y) {
+			for (int x = 0; x < n; ++x) {
+				glm::vec2 d = glm::vec2(x + 0.5f, y + 0.5f) * (kTileSize / n) - glm::vec2(cap.x, cap.z);
+				d -= glm::round(d / kTileSize) * kTileSize;
+				float w = std::max(0.0f, 1.0f - glm::dot(d, d) / (radius * radius));
+				spill[y * n + x] += shape.capColor * shape.capColor * (0.24f * w * w * w);
+			}
+		}
+	}
+
 	// Clusters of mushrooms spread evenly over the tile, off the paths
-	static void buildScene(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+	void buildScene(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
 		std::mt19937 rng(kMushroomSeed);
 		std::uniform_real_distribution<float> unit(0.0f, 1.0f);
 		for (int cluster = 0; cluster < kClustersPerTile; ++cluster) {
@@ -1026,6 +1043,7 @@ struct Mushrooms {
 				Shape shape = randomShape(rng, size);
 				size_t first = vertices.size();
 				addMushroom(shape, transform, vertices, indices);
+				bakePool(glm::vec3(transform * glm::vec4(shape.bend, shape.stemHeight, 0.0f, 1.0f)), shape);
 				float height = shape.stemHeight + shape.capHeight;
 				if (height < kSwayMaxHeight) setSway(vertices, first, glm::vec4(p.x, groundHeight, p.y, height));
 			}
@@ -1036,7 +1054,15 @@ struct Mushrooms {
 		std::vector<Vertex> vertices;
 		std::vector<GLuint> indices;
 		buildForest(groundHeight, vertices, indices);
+		spill.assign(kSpillSize * kSpillSize, glm::vec3(0.0f));
 		buildScene(groundHeight, vertices, indices);
+		glGenTextures(1, &spillTextureID);
+		glActiveTexture(GL_TEXTURE9);
+		glBindTexture(GL_TEXTURE_2D, spillTextureID);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, kSpillSize, kSpillSize, 0, GL_RGB, GL_FLOAT, spill.data());
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glActiveTexture(GL_TEXTURE0);
 		buildLamps(groundHeight, vertices, indices, lampLights);
 		buildBoardwalk(groundHeight, vertices, indices);
 		keepMossAboveCaps(vertices);
@@ -1094,6 +1120,7 @@ struct Mushrooms {
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteTextures(1, &textureID);
+		glDeleteTextures(1, &spillTextureID);
 		glDeleteProgram(programID);
 	}
 };
@@ -2171,6 +2198,8 @@ static void setLightConstants(GLuint program) {
 	glUniform1i(glGetUniformLocation(program, "lampShadowMaps"), 3);
 	glUniform1f(glGetUniformLocation(program, "lampShadowNear"), kLampShadowNear);
 	glUniform1f(glGetUniformLocation(program, "lampShadowFar"), kLampLightRange);
+	glUniform1i(glGetUniformLocation(program, "spillMap"), 9);
+	glUniform1f(glGetUniformLocation(program, "tileSize"), kTileSize);
 }
 
 // This frame's cap light and its shadow map's light matrix (scene space)
@@ -2342,6 +2371,7 @@ int main(void)
 	textures[0].load(mushroomTexturePath);
 	textures[1] = imageFromGltf(bot.model.images[0]);
 	tracer.setTextures(textures);
+	tracer.setSpill(mushrooms.spill, kGroundHeight);
 	// The sky, for reflections in the water (same shift and brightness as box.vert / box.frag)
 	CpuImage skyImage;
 	skyImage.load(skyTexturePath);
@@ -2586,6 +2616,9 @@ int main(void)
 		characterLamps(tracer, mushrooms.lampLights, head, lampPositions, lampIntensities);
 		for (glm::vec3 &position : lampPositions) position = glm::vec3(sceneToWorld * glm::vec4(position, 1.0f));
 		bot.setLamps(lampPositions, lampIntensities, kCharacterLampRange);
+		glm::vec3 moonDirection = glm::mat3(sceneToWorld) * glm::normalize(glm::vec3(-0.45f, 0.74f, 0.5f));
+		glUseProgram(bot.programID);
+		glUniform3fv(glGetUniformLocation(bot.programID, "moonDirection"), 1, &moonDirection[0]);
 		if (refraction.begin(framebufferWidth, framebufferHeight)) {
 			setUnderwaterPass(bot.programID, true);
 			bot.render(viewProjection, capLight, kLightIntensity);

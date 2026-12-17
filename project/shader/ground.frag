@@ -4,6 +4,10 @@ in vec3 worldPosition;
 
 out vec3 finalColor;
 
+// Glow cast by the caps onto the water, baked per tile (repeats with it)
+uniform sampler2D spillMap;
+uniform float tileSize;
+
 // Lights as in the path tracer: the cap light and the lamp lights near this tile, fading out by
 // their ranges
 uniform vec3 lightPosition;
@@ -285,6 +289,7 @@ void main()
 	vec3 under = seabedAlbedo(seabed.xz) * (ambientLight * waterTransmittance(seabedDepth) + light.seabed) * through +
 		waterScatter * (ambientLight + light.surface) * (1.0 - through);
 	under = withUnderwater(under, worldPosition, refracted, pathLength, light.surface);
+	under += 0.26 * texture(spillMap, worldPosition.xz / tileSize).rgb;
 	float cosine = max(-dot(view, normal), 0.0);
 	float fresnel = reflectionStrength * (waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0));
 	vec2 reflectionUV = gl_FragCoord.xy / viewportSize + normal.xz * reflectionDistortion;

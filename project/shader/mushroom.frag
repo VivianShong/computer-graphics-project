@@ -13,6 +13,9 @@ uniform bool depthPass;   // drawing into the shadow map
 // the water shader to show bent
 uniform bool underwaterPass;
 uniform float waterHeight;
+// Glow cast by the caps onto low surfaces, baked per tile (repeats with it)
+uniform sampler2D spillMap;
+uniform float tileSize;
 
 // Lights as in the path tracer: the cap light and the lamp lights near this tile, fading out by
 // their ranges
@@ -149,7 +152,9 @@ void main()
 
 	// Lighting
 	vec3 normal = normalize(worldNormal);
-	vec3 v = baseColor * (ambientLight + directLight(worldPosition, normal)) + baseColor * color.a * glowStrength;
+	vec3 moon = vec3(0.07, 0.22, 0.32) * max(0.0, dot(normal, normalize(vec3(-0.45, 0.74, 0.5))));
+	vec3 spill = texture(spillMap, worldPosition.xz / tileSize).rgb * (1.0 - smoothstep(0.0, 58.0, worldPosition.y - waterHeight));
+	vec3 v = baseColor * (ambientLight + moon + spill + directLight(worldPosition, normal)) + baseColor * color.a * glowStrength;
 
 	// Tone mapping
 	v = v / (1.0 + v);

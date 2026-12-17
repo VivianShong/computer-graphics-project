@@ -9,6 +9,7 @@ out vec4 finalColor;   // alpha 1 where drawn (the refraction pass reads it)
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
 uniform float lightRange;
+uniform vec3 moonDirection;   // towards the moon (world space)
 uniform sampler2D textureSampler;
 uniform bool depthPass;   // drawing into a shadow map
 // In the depth pass, parts within shadowClearance of the light cast no shadow (the cap light is
@@ -59,7 +60,11 @@ void main()
 		float fade = max(1.0 - lampDist * lampDist / pow(lampRange, 4.0), 0.0);
 		diffuse += lampIntensities[i] * clamp(dot(normalize(toLamp), normal), 0.0, 1.0) / lampDist * fade * fade;
 	}
-	vec3 v = baseColor * (ambientLight + diffuse);
+	vec3 moon = vec3(0.18, 0.36, 0.52) * max(0.0, dot(normal, moonDirection));
+	vec3 v = baseColor * (ambientLight + diffuse + moon);
+	// The cyan pigment on the character's cap lights up
+	float pigment = smoothstep(0.08, 0.38, texel.g - texel.r);
+	v += pigment * baseColor * vec3(0.5, 1.7, 2.1);
 
 	// Tone mapping
 	v = v / (1.0 + v);
