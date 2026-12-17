@@ -1,13 +1,15 @@
 #version 330 core
 
-// Screen-space ambient occlusion and bloom (as on the scene branch): darkens pixels with nearer
-// surfaces around them, judged from the depth buffer alone, and adds glow around bright pixels
+// Screen-space ambient occlusion, bloom, fog and vignette (as on the scene branch): darkens pixels
+// with nearer surfaces around them, judged from the depth buffer alone, adds glow around bright
+// pixels, fades distant ones into a mist that is brightest at the horizon, and darkens the corners
 in vec2 uv;
 out vec3 result;
 
 uniform sampler2D sceneColor;
 uniform sampler2D sceneDepth;
 uniform vec3 camera;      // near, far, tan(vertical field of view / 2)
+uniform float pitch;      // the camera's, in radians (up > 0)
 uniform sampler2D glowMap;   // the bright parts at a quarter size, with mipmaps for blurring
 
 const float worldRadius = 6.0;     // how far around a point to look, in scene units
@@ -47,4 +49,12 @@ void main()
 	           + 0.42 * textureLod(glowMap, uv, 2.4).rgb
 	           + 0.48 * textureLod(glowMap, uv, 3.8).rgb;
 	result += light * (1.0 - result);
+	// Fog: how far above or below the horizon this pixel looks decides its colour, the distance how much
+	float elevation = sin(pitch) + cos(pitch) * (2.0 * uv.y - 1.0) * camera.z;
+	float mist = exp(-4.2 * abs(elevation));
+	vec3 fog = mix(vec3(0.042, 0.041, 0.119), vec3(0.18, 0.405, 0.47), mist);
+	float haze = 0.52 * smoothstep(125.0, 1150.0, z) + 0.48 * smoothstep(850.0, 3050.0, z);
+	result = mix(result, fog, haze * (0.78 + 0.22 * mist));
+	// Vignette
+	result *= 1.0 - 0.42 * dot(uv - 0.5, uv - 0.5);
 }

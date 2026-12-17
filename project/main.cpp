@@ -498,7 +498,8 @@ static const float kTileSize = 950.0f;                 // one tile: x in [-475, 
 static const float kBlockSize = 0.5f * kTileSize;      // distance between parallel paths
 static const float kPathHalfWidth = 45.0f;             // clear strip along each path
 static const float kCrossPathZ = -0.25f * kTileSize;   // a path along x (paths along z are at x = 0, +-475)
-static const int kTileCopies = 2;                      // tile copies on each side of the first one, in x and z
+static const int kTileCopies = 4;                      // tile copies on each side of the first one, in x and z
+static const float kTileDrawDistance = 3250.0f;        // tiles further from the camera are not drawn (the fog hides them)
 static const int kTracedTileCopies = 1;                // the same for the path tracer (3 x 3 tiles, for speed)
 static const int kClustersPerTile = 26;
 // Moving: W/S move the mushrooms past the character, A/D turn
@@ -2296,6 +2297,20 @@ static GLint shadowLayer(const std::vector<glm::vec3> &shadowedLights, const glm
 	return -1;
 }
 
+// Whether any of a tile's box (around `centre`, scene space, up to the treetops) is on screen
+static bool tileInView(const glm::mat4 &sceneViewProjection, const glm::vec3 &centre) {
+	int outside = 15;   // a bit per side of the screen that every corner is beyond
+	for (float x : {-850.0f, 850.0f}) {
+		for (float y : {0.0f, 800.0f}) {
+			for (float z : {-850.0f, 850.0f}) {
+				glm::vec4 p = sceneViewProjection * glm::vec4(centre + glm::vec3(x, y, z), 1.0f);
+				outside &= (p.x < -p.w ? 1 : 0) | (p.x > p.w ? 2 : 0) | (p.y < -p.w ? 4 : 0) | (p.y > p.w ? 8 : 0);
+			}
+		}
+	}
+	return outside == 0;
+}
+
 // The lamps that reach tile copy `offset` (from it and its neighbours); `lightingOffset` is where
 // the drawn mesh is in the scene. A light in `shadowedLights` uses the shadow map with its index.
 static void setTileLamps(GLuint program, const glm::vec3 &offset, const glm::vec3 &lightingOffset,
@@ -2709,6 +2724,9 @@ int main(void)
 					continue;
 				}
 				glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
+				if (!tileReaches(offset, sceneCamera, kTileDrawDistance) || !tileInView(sceneViewProjection, offset + groundCentre)) {
+					continue;
+				}
 				glm::mat4 tileToWorld = sceneToWorld * glm::translate(glm::mat4(1.0f), offset);
 				setTileLamps(ground.programID, offset, offset + groundCentre, lamps, shadowedLights);
 				ground.render(viewProjection * tileToWorld * glm::translate(glm::mat4(1.0f), groundCentre));
@@ -2723,7 +2741,7 @@ int main(void)
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		}
 		bot.render(viewProjection, capLight, kLightIntensity);
-		ssao.finish(framebufferWidth, framebufferHeight, kZNear, kZFar, std::tan(glm::radians(kFoV) * 0.5f));
+		ssao.finish(framebufferWidth, framebufferHeight, kZNear, kZFar, std::tan(glm::radians(kFoV) * 0.5f), pitch);
 
 		glfwSwapBuffers(window);
 

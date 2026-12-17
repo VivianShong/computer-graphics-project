@@ -1,4 +1,4 @@
-// Screen-space ambient occlusion and bloom: the frame is drawn into an offscreen colour + depth
+// Screen-space ambient occlusion, bloom, fog and vignette: the frame is drawn into an offscreen colour + depth
 // target, then copied to the window with creases and contact areas darkened (shader/ssao.frag),
 // estimated from the depth around each pixel, and glow spread around bright pixels. The bright
 // parts are extracted at a quarter size (shader/highlights.frag) and blurred by its mipmaps.
@@ -64,8 +64,8 @@ struct SsaoPost {
 		return true;
 	}
 
-	// Copies the frame to the window with ambient occlusion and bloom
-	void finish(int w, int h, float zNear, float zFar, float tanHalfFov) {
+	// Copies the frame to the window with ambient occlusion, bloom, fog and vignette
+	void finish(int w, int h, float zNear, float zFar, float tanHalfFov, float pitch) {
 		glDisable(GL_DEPTH_TEST);
 		glBindVertexArray(vertexArrayID);
 		glActiveTexture(GL_TEXTURE0);
@@ -88,6 +88,7 @@ struct SsaoPost {
 		glUniform1i(glGetUniformLocation(programID, "sceneDepth"), 1);
 		glUniform1i(glGetUniformLocation(programID, "glowMap"), 2);
 		glUniform3f(glGetUniformLocation(programID, "camera"), zNear, zFar, tanHalfFov);
+		glUniform1f(glGetUniformLocation(programID, "pitch"), pitch);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		glBindVertexArray(0);
 		glEnable(GL_DEPTH_TEST);
