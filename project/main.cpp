@@ -509,6 +509,12 @@ static const float kPlankHalfWidth = 38.0f;     // across the path (kPathHalfWid
 static const float kPlankThickness = 5.0f;
 static const glm::vec3 kPlankColor(0.45f, 0.30f, 0.18f);   // sRGB wood
 static const float kPlankShadeVariation = 0.15f;           // each plank a little lighter or darker
+// Trees standing in the water, one per cell of a jittered grid over the tile, off the paths
+static const unsigned int kTreeSeed = 815;
+static const int kTreeGrid = 7;                            // kTreeGrid x kTreeGrid cells per tile
+static const float kTreePathClearance = 88.0f;             // no trunk this close to a path's centre line
+static const glm::vec3 kBarkColor(0.25f, 0.22f, 0.34f);    // sRGB
+static const glm::vec2 kBarkUV(-2.0f);                     // untextured, marked as bark
 // Tall lamp mushrooms with glowing cyan caps: two per tile, in diagonally opposite blocks
 static const float kLampOffset = 90.0f;        // distance of the stem from both paths at a junction
 static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +10 degrees
@@ -822,6 +828,61 @@ struct Mushrooms {
 		return std::min(distanceToPath(p.x, 0.0f), distanceToPath(p.y, kCrossPathZ));
 	}
 
+	// A tapered tube swept along `spine`, with five shallow flutes. Each ring turns to follow
+	// the spine's tangent.
+	static void addLimb(const std::vector<glm::vec3> &spine, const std::vector<float> &radii, const glm::vec3 &tint,
+		int sides, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		GLuint first = static_cast<GLuint>(vertices.size());
+		int rings = static_cast<int>(spine.size());
+		glm::vec3 axis(1.0f, 0.0f, 0.0f);
+		for (int i = 0; i < rings; ++i) {
+			glm::vec3 along = glm::normalize(spine[std::min(i + 1, rings - 1)] - spine[std::max(i - 1, 0)]);
+			glm::vec3 side = glm::normalize(glm::cross(axis, along));
+			axis = glm::cross(along, side);
+			for (int j = 0; j <= sides; ++j) {
+				float angle = 2.0f * kPi * j / sides;
+				glm::vec3 normal = axis * std::cos(angle) + side * std::sin(angle);
+				float ridge = 0.88f + 0.12f * std::cos(5.0f * angle);
+				vertices.push_back({spine[i] + normal * (radii[i] * ridge), normal, glm::vec4(tint * ridge, 0.0f), kBarkUV});
+			}
+		}
+		addGridIndices(first, rings, sides + 1, indices);
+	}
+
+	static glm::vec3 radial(float angle) {
+		return glm::vec3(std::cos(angle), 0.0f, std::sin(angle));
+	}
+
+	// Trees: a trunk that bends out to a fork, then rises and narrows to a point, with branches
+	static void buildForest(float waterHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		std::mt19937 rng(kTreeSeed);
+		std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+		for (int i = 0; i < kTreeGrid * kTreeGrid; ++i) {
+			float x = ((i % kTreeGrid + unit(rng)) / kTreeGrid - 0.5f) * kTileSize;
+			float z = -(i / kTreeGrid + unit(rng)) / kTreeGrid * kTileSize;
+			bool nearLamp = std::fabs(x) < 140.0f && std::fabs(z - (kCrossPathZ - kLampOffset)) < 90.0f;
+			if (distanceToPaths(glm::vec2(x, z)) < kTreePathClearance || nearLamp) continue;
+			glm::vec3 base(x, waterHeight - 6.0f, z);
+			float r = 13.0f + 23.0f * unit(rng);
+			glm::vec3 bend = radial(6.28f * unit(rng)) * r;
+			glm::vec3 fork = base + kUp * (145.0f + 145.0f * unit(rng)) + bend;
+			addLimb({base, base + kUp * 40.0f, fork - bend * 0.4f - kUp * 65.0f, fork,
+				fork + kUp * 125.0f - bend, fork + kUp * 390.0f + bend},
+				{2.0f * r, r, 0.82f * r, 0.72f * r, 0.52f * r, 0.24f * r}, kBarkColor, 12, vertices, indices);
+			// Branches spaced up the trunk from the fork, each sagging in the middle and turning up at the end
+			for (int j = 0; j < 5; ++j) {
+				glm::vec3 dir = radial(1.257f * j + 0.7f * unit(rng));
+				glm::vec3 start = fork + kUp * (29.0f * j);
+				float reach = 95.0f + 84.0f * unit(rng);
+				float rise = 48.0f + 70.0f * unit(rng);
+				glm::vec3 end = start + dir * reach + kUp * rise;
+				glm::vec3 joint = glm::mix(start, end, 0.55f) - kUp * 30.0f;
+				addLimb({start, joint, end, end + dir * 40.0f + kUp * 75.0f},
+					{0.62f * r, 0.39f * r, 5.0f, 0.6f}, kBarkColor, 7, vertices, indices);
+			}
+		}
+	}
+
 	// Clusters of mushrooms spread evenly over the tile, off the paths
 	static void buildScene(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
 		std::mt19937 rng(kMushroomSeed);
@@ -849,6 +910,7 @@ struct Mushrooms {
 	void initialize(float groundHeight) {
 		std::vector<Vertex> vertices;
 		std::vector<GLuint> indices;
+		buildForest(groundHeight, vertices, indices);
 		buildScene(groundHeight, vertices, indices);
 		buildLamps(groundHeight, vertices, indices, lampLights);
 		buildBoardwalk(groundHeight, vertices, indices);
