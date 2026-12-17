@@ -8,6 +8,7 @@ out vec3 finalColor;
 
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
+uniform float lightRange;
 uniform sampler2D textureSampler;
 uniform bool depthPass;   // drawing into a shadow map
 // In the depth pass, parts within shadowClearance of the light cast no shadow (the cap light is
@@ -42,9 +43,11 @@ void main()
 	// Lighting
 	vec3 normal = normalize(worldNormal);
 	vec3 lightDir = lightPosition - worldPosition;
-	float lightDist = dot(lightDir, lightDir);
+	// The cap light fades out by lightRange, as in the path tracer
+	float lightDist = max(dot(lightDir, lightDir), 1.0);
+	float capFade = max(1.0 - lightDist * lightDist / pow(lightRange, 4.0), 0.0);
 	lightDir = normalize(lightDir);
-	vec3 diffuse = lightIntensity * clamp(dot(lightDir, normal), 0.0, 1.0) / lightDist;
+	vec3 diffuse = lightIntensity * clamp(dot(lightDir, normal), 0.0, 1.0) / lightDist * capFade * capFade;
 	for (int i = 0; i < lampCount; ++i) {
 		vec3 toLamp = lampPositions[i] - worldPosition;
 		float lampDist = dot(toLamp, toLamp);

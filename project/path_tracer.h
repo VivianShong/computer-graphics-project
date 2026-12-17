@@ -625,6 +625,11 @@ private:
 		return light.intensity / kPi * cosine / distance2 * (fade * fade);
 	}
 
+	// Where `light` is as seen from p: the lamps repeat with the tiles, the character's cap light (lights_[0]) does not
+	glm::vec3 lightPosition(const PointLight &light, const glm::vec3 &p) const {
+		return &light == &lights_[0] ? light.position : nearestCopy(light.position, p);
+	}
+
 	// What a reflection shows: the sky, the character, or a surface with direct light only
 	glm::vec3 reflectedColor(const Ray &ray) const {
 		Surface hit;
@@ -637,7 +642,7 @@ private:
 	glm::vec3 characterColor(const Surface &s) const {
 		glm::vec3 light(kAmbientLight);
 		for (const PointLight &l : lights_) {
-			glm::vec3 toLight = nearestCopy(l.position, s.position) - s.position;
+			glm::vec3 toLight = lightPosition(l, s.position) - s.position;
 			float distance2 = std::max(glm::dot(toLight, toLight), 1.0f);
 			float fade = 1.0f - distance2 * distance2 / (l.range * l.range * l.range * l.range);
 			if (fade <= 0.0f) continue;
@@ -693,7 +698,7 @@ private:
 	// Light from one point light, if nothing is in the way (diffuse surface). It fades
 	// smoothly to zero at the range, so there is no hard edge.
 	glm::vec3 lightFrom(const PointLight &light, const Surface &s) const {
-		glm::vec3 toLight = nearestCopy(light.position, s.position) - s.position;
+		glm::vec3 toLight = lightPosition(light, s.position) - s.position;
 		float distance2 = glm::dot(toLight, toLight), distance = std::sqrt(distance2);
 		float fade = 1.0f - std::pow(distance / light.range, 4.0f);
 		if (fade <= 0.0f) return glm::vec3(0.0f);

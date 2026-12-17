@@ -2145,6 +2145,8 @@ int main(void)
 
 	Character bot;
 	bot.initialize();
+	glUseProgram(bot.programID);
+	glUniform1f(glGetUniformLocation(bot.programID, "lightRange"), kLightRange);
 
 	// Applied bottom to top: move centre to origin, turn around, move back
 	glm::mat4 botModel(1.0f);
