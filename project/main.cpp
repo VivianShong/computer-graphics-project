@@ -2494,6 +2494,8 @@ int main(void)
 		glUniform3fv(glGetUniformLocation(ground.programID, "cameraPosition"), 1, &sceneCamera[0]);
 		glUniform1i(glGetUniformLocation(ground.programID, "tracedReflections"), tracedReflections);
 		glUniform2fv(glGetUniformLocation(ground.programID, "viewportSize"), 1, &viewportSize[0]);
+		glm::mat4 sceneViewProjection = viewProjection * sceneToWorld;
+		glUniformMatrix4fv(glGetUniformLocation(ground.programID, "sceneViewProjection"), 1, GL_FALSE, &sceneViewProjection[0][0]);
 		glUniform1f(glGetUniformLocation(ground.programID, "time"), float(now));
 		glActiveTexture(GL_TEXTURE2);
 		glBindTexture(GL_TEXTURE_2D, skybox.textureID);

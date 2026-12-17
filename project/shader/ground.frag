@@ -128,6 +128,11 @@ vec3 waterTransmittance(float distance)
 // Light from the water around p, as seen along `view`: diffuse light on the surface and on the
 // seabed point below it, and the glint off the rippled surface (normal N). The shadow is tested
 // once, at the surface.
+// How strongly each light reaches the seabed. The cap light, straight above the character, is
+// dimmed there and the lamps brightened, so the lamps' slanted shadows of the character show
+const float capLightOnSeabed = 0.3;
+const float lampLightOnSeabed = 2.0;
+
 struct WaterLight {
 	vec3 surface;
 	vec3 seabed;
@@ -135,12 +140,12 @@ struct WaterLight {
 };
 
 void addWaterLight(inout WaterLight light, vec3 p, vec3 N, vec3 view, vec3 seabed,
-	vec3 position, vec3 intensity, float range, float shadow)
+	vec3 position, vec3 intensity, float range, float shadow, float seabedShadow, float seabedStrength)
 {
 	light.surface += pointLight(p, up, position, intensity, range) * shadow;
 	vec3 seabedToLight = position - seabed;
 	float cosine = seabedToLight.y / length(seabedToLight);
-	light.seabed += pointLight(seabed, up, position, intensity, range) * shadow *
+	light.seabed += pointLight(seabed, up, position, intensity, range) * seabedShadow * seabedStrength *
 		waterTransmittance(seabedDepth / max(cosine, 0.1));
 	vec3 toLight = position - p;
 	float distanceSquared = dot(toLight, toLight);
@@ -153,9 +158,15 @@ void addWaterLight(inout WaterLight light, vec3 p, vec3 N, vec3 view, vec3 seabe
 WaterLight waterLight(vec3 p, vec3 N, vec3 view, vec3 seabed)
 {
 	WaterLight light = WaterLight(vec3(0.0), vec3(0.0), vec3(0.0));
-	addWaterLight(light, p, N, view, seabed, lightPosition, lightIntensity, lightRange, capShadow(p));
-	for (int i = 0; i < lampCount; ++i)
-		addWaterLight(light, p, N, view, seabed, lampPositions[i], lampIntensity, lampRange, lampShadow(p, lampShadowLayers[i]));
+	// Shadows tested at the surface for its own light, and at the seabed for the seabed's (things
+	// under the water, like the character's feet, shadow only the seabed)
+	addWaterLight(light, p, N, view, seabed, lightPosition, lightIntensity, lightRange, capShadow(p), capShadow(seabed),
+		capLightOnSeabed);
+	for (int i = 0; i < lampCount; ++i) {
+		int layer = lampShadowLayers[i];
+		addWaterLight(light, p, N, view, seabed, lampPositions[i], lampIntensity, lampRange,
+			lampShadow(p, layer), lampShadow(seabed, layer), lampLightOnSeabed);
+	}
 	return light;
 }
 
@@ -178,6 +189,10 @@ uniform sampler2D reflectionSampler;
 uniform vec2 viewportSize;
 // The character's parts under the water, drawn beforehand (bot.frag's output, alpha 1 where drawn)
 uniform sampler2D refractionSampler;
+uniform mat4 sceneViewProjection;   // scene space to clip space, for finding where a point is on screen
+// How far rays bend going into the water: 0 = straight on, 1 = real water. Real water squashes the
+// character's submerged legs almost flat at this low camera angle, so they bend only partly.
+const float refractionStrength = 0.25;
 
 vec3 skyRadiance(vec3 d)
 {
@@ -209,8 +224,6 @@ const float waveSpeeds[kWaveCount] = float[](9.0, 7.0, 5.5, 4.0);
 const float waveSlopes[kWaveCount] = float[](0.035, 0.03, 0.025, 0.02);
 // How far (in screen fractions per unit of tilt) the ripples shift the traced reflections
 const float reflectionDistortion = 0.25;
-// The same for the character seen under the water (refraction bends it less)
-const float refractionDistortion = 0.05;
 // How much of the Fresnel reflection is kept, so what is under the surface shows through more
 const float reflectionStrength = 0.4;
 // How much of the water between the surface and the seabed is in front of the character's
@@ -227,11 +240,13 @@ vec3 waterNormal(vec2 xz)
 	return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 
-// What is under the surface here, with the character's submerged parts in front of the seabed:
-// shifted by the ripples, dimmed and tinted by the water between them and the surface
-vec3 withCharacter(vec3 under, vec3 normal, float pathLength, vec3 surfaceLight)
+// What is under the surface here, with the character's submerged parts in front of the seabed.
+// They are looked up where the refracted ray reaches the seabed (where its feet stand), so they
+// are bent like the sand and line up with its shadows; dimmed and tinted by the water in front.
+vec3 withCharacter(vec3 under, vec3 seabed, float pathLength, vec3 surfaceLight)
 {
-	vec2 refractionUV = gl_FragCoord.xy / viewportSize + normal.xz * refractionDistortion;
+	vec4 seabedClip = sceneViewProjection * vec4(seabed, 1.0);
+	vec2 refractionUV = seabedClip.xy / seabedClip.w * 0.5 + 0.5;
 	vec4 character = texture(refractionSampler, clamp(refractionUV, 0.0, 1.0));
 	if (character.a < 0.5) return under;
 	vec3 shown = pow(character.rgb, vec3(2.2));
@@ -244,14 +259,14 @@ void main()
 {
 	vec3 normal = waterNormal(worldPosition.xz);
 	vec3 view = normalize(worldPosition - cameraPosition);
-	vec3 refracted = refract(view, normal, 1.0 / waterIor);
+	vec3 refracted = normalize(mix(view, refract(view, normal, 1.0 / waterIor), refractionStrength));
 	float pathLength = seabedDepth / max(-refracted.y, 1e-3);
 	vec3 seabed = worldPosition + refracted * pathLength;
 	WaterLight light = waterLight(worldPosition, normal, view, seabed);
 	vec3 through = waterTransmittance(pathLength);
 	vec3 under = seabedAlbedo(seabed.xz) * (ambientLight * waterTransmittance(seabedDepth) + light.seabed) * through +
 		waterScatter * (ambientLight + light.surface) * (1.0 - through);
-	under = withCharacter(under, normal, pathLength, light.surface);
+	under = withCharacter(under, seabed, pathLength, light.surface);
 	float cosine = max(-dot(view, normal), 0.0);
 	float fresnel = reflectionStrength * (waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0));
 	vec2 reflectionUV = gl_FragCoord.xy / viewportSize + normal.xz * reflectionDistortion;
