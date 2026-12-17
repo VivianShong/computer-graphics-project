@@ -19,6 +19,7 @@
 #include "trace_display.h"
 #include "refraction_target.h"
 #include "reed_sway.h"
+#include "ssao_post.h"
 
 #include <algorithm>
 #include <cassert>
@@ -45,6 +46,7 @@ static const char *botVertPath = "../project/shader/bot.vert";
 static const char *botFragPath = "../project/shader/bot.frag";
 static const char *groundVertPath = "../project/shader/ground.vert";
 static const char *groundFragPath = "../project/shader/ground.frag";
+static const char *ssaoFragPath = "../project/shader/ssao.frag";
 static const char *mushroomVertPath = "../project/shader/mushroom.vert";
 static const char *mushroomFragPath = "../project/shader/mushroom.frag";
 static const char *mushroomTexturePath = "../mycena_chlorophos/textures/mushrooms_baseColor.png";
@@ -486,6 +488,8 @@ static float cameraPitch = 15.0f;             // Up/Down
 
 static const bool usePathTracing = false;
 static bool useTracedReflections = true;
+// O toggles screen-space ambient occlusion
+static bool useSsao = true;
 
 // Mushroom field: square tiles repeated in every direction, so it never ends and looks the same
 // whichever way the character faces. Boardwalks run along x and along z every kBlockSize,
@@ -2048,6 +2052,9 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 
 
 
+	if (key == GLFW_KEY_O && action == GLFW_PRESS)
+		useSsao = !useSsao;
+
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
 }
@@ -2351,6 +2358,8 @@ int main(void)
 
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
+	SsaoPost ssao;
+	if (!ssao.initialize(displayVertPath, ssaoFragPath)) return -1;
 	for (GLuint program : {ground.programID, display.programID}) setWaterConstants(program);
 	// Traced reflections for OpenGL's water (texture unit 4)
 	GLuint reflectionTextureID = 0;
@@ -2448,7 +2457,9 @@ int main(void)
 			glfwPollEvents();   // minimised
 			continue;
 		}
-		glViewport(0, 0, framebufferWidth, framebufferHeight);
+		// The frame is drawn offscreen, for the ambient occlusion pass at the end
+		ssao.bind(framebufferWidth, framebufferHeight);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 		float aspect = (float)framebufferWidth / framebufferHeight;
 
 		// View direction from yaw/pitch (0, 0 = horizontal along -z); camera position stays fixed
@@ -2512,6 +2523,7 @@ int main(void)
 		capShadow.beginDepthPass();
 		drawShadowCasters(capLightMatrix, sceneCapLight, kLightRange, kCapLightClearance);
 		capShadow.endDepthPass(framebufferWidth, framebufferHeight);
+		ssao.bind(framebufferWidth, framebufferHeight);
 		// The nearest lamps' ring lights, each with its own map looking down from it (OpenGL mode
 		// only: with path tracing, OpenGL draws only tiles too far from the character)
 		std::vector<glm::vec3> shadowedLights;
@@ -2526,6 +2538,7 @@ int main(void)
 				drawShadowCasters(lampLightMatrices.back(), light, kLampLightRange, 0.0f);
 			}
 			lampShadows.endDepthPasses(framebufferWidth, framebufferHeight);
+			ssao.bind(framebufferWidth, framebufferHeight);
 			for (GLuint program : {mushrooms.programID, ground.programID}) {
 				glUseProgram(program);
 				glUniformMatrix4fv(glGetUniformLocation(program, "lampLightMatrices"),
@@ -2590,6 +2603,7 @@ int main(void)
 			setUnderwaterPass(mushrooms.programID, false);
 		}
 		refraction.end();
+		ssao.bind(framebufferWidth, framebufferHeight);
 		glActiveTexture(GL_TEXTURE7);
 		glBindTexture(GL_TEXTURE_2D, refraction.textureID);
 		glActiveTexture(GL_TEXTURE8);
@@ -2628,6 +2642,7 @@ int main(void)
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		}
 		bot.render(viewProjection, capLight, kLightIntensity);
+		ssao.finish(framebufferWidth, framebufferHeight, kZNear, kZFar, std::tan(glm::radians(kFoV) * 0.5f), useSsao);
 
 		glfwSwapBuffers(window);
 
@@ -2647,6 +2662,7 @@ int main(void)
 	mushrooms.cleanup();
 	ground.cleanup();
 	refraction.cleanup();
+	ssao.cleanup();
 	capShadow.cleanup();
 	glDeleteTextures(1, &reflectionTextureID);
 	lampShadows.cleanup();
