@@ -2453,7 +2453,7 @@ int main(void)
 	display.initialize(displayVertPath, displayFragPath);
 	SsaoPost ssao;
 	if (!ssao.initialize(displayVertPath, ssaoFragPath, highlightsFragPath)) return -1;
-	// Fireflies: one point each, instanced from a buffer of their positions updated every frame
+	// Fireflies and butterflies, instanced from a buffer of their positions and velocities updated every frame
 	GLuint firefliesProgramID = LoadShadersFromFile(firefliesVertPath, firefliesFragPath);
 	if (firefliesProgramID == 0) {
 		std::cerr << "Failed to load firefly shaders." << std::endl;
@@ -2465,10 +2465,18 @@ int main(void)
 	glGenBuffers(1, &fireflyBufferID);
 	glBindVertexArray(fireflyArrayID);
 	glBindBuffer(GL_ARRAY_BUFFER, fireflyBufferID);
-	glEnableVertexAttribArray(0);
-	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Swarm::Fly), (void *)offsetof(Swarm::Fly, position));
-	glVertexAttribDivisor(0, 1);
+	for (GLuint attribute : {0u, 1u}) {
+		glEnableVertexAttribArray(attribute);
+		glVertexAttribDivisor(attribute, 1);
+	}
 	glBindVertexArray(0);
+	// Points the instance attributes at bugs[first, ...) and picks fireflies or butterflies
+	auto selectBugs = [&](int first, bool butterflies) {
+		glUniform1i(glGetUniformLocation(firefliesProgramID, "butterfly"), butterflies);
+		size_t start = first * sizeof(Swarm::Bug);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Swarm::Bug), (void *)(start + offsetof(Swarm::Bug, position)));
+		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Swarm::Bug), (void *)(start + offsetof(Swarm::Bug, velocity)));
+	};
 	for (GLuint program : {ground.programID, display.programID}) setWaterConstants(program);
 	// Traced reflections for OpenGL's water (texture unit 4)
 	GLuint reflectionTextureID = 0;
@@ -2761,19 +2769,26 @@ int main(void)
 		}
 		bot.render(viewProjection, capLight, kLightIntensity);
 
-		// Fireflies, added onto the frame without hiding what is behind them
+		// Butterflies (two-sided, blended), then fireflies, added onto the frame without hiding what is behind them
 		swarm.update(deltaTime);
 		glBindVertexArray(fireflyArrayID);
 		glBindBuffer(GL_ARRAY_BUFFER, fireflyBufferID);
-		glBufferData(GL_ARRAY_BUFFER, sizeof(Swarm::Fly) * swarm.flies.size(), swarm.flies.data(), GL_STREAM_DRAW);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(Swarm::Bug) * swarm.bugs.size(), swarm.bugs.data(), GL_STREAM_DRAW);
 		glUseProgram(firefliesProgramID);
 		glUniformMatrix4fv(glGetUniformLocation(firefliesProgramID, "sceneViewProjection"), 1, GL_FALSE, &sceneViewProjection[0][0]);
 		glUniform3fv(glGetUniformLocation(firefliesProgramID, "eye"), 1, &sceneCamera[0]);
 		glUniform1f(glGetUniformLocation(firefliesProgramID, "tileSize"), kTileSize);
 		glUniform1f(glGetUniformLocation(firefliesProgramID, "time"), float(now));
 		glUniform1f(glGetUniformLocation(firefliesProgramID, "height"), float(framebufferHeight));
-		glEnable(GL_PROGRAM_POINT_SIZE);
 		glEnable(GL_BLEND);
+		selectBugs(Swarm::kFlies, true);
+		GLboolean culling = glIsEnabled(GL_CULL_FACE);
+		glDisable(GL_CULL_FACE);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glDrawArraysInstanced(GL_TRIANGLES, 0, 12, Swarm::kButterflies);
+		if (culling) glEnable(GL_CULL_FACE);
+		selectBugs(0, false);
+		glEnable(GL_PROGRAM_POINT_SIZE);
 		glBlendFunc(GL_ONE, GL_ONE);
 		glDepthMask(GL_FALSE);
 		glDrawArraysInstanced(GL_POINTS, 0, 1, Swarm::kFlies);
