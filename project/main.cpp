@@ -2455,7 +2455,7 @@ int main(void)
 	GLuint reflectionTextureID = 0;
 	glGenTextures(1, &reflectionTextureID);
 	TraceDisplay::setupTexture(reflectionTextureID, GL_LINEAR);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kTraceWidth, kTraceHeight, 0, GL_RGB, GL_FLOAT, tracer.waterReflections().data());
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kReflectionWidth, kReflectionHeight, 0, GL_RGB, GL_FLOAT, tracer.waterReflections().data());
 	glUseProgram(ground.programID);
 	glUniform1i(glGetUniformLocation(ground.programID, "reflectionSampler"), 4);
 	glUniform1i(glGetUniformLocation(ground.programID, "refractionSampler"), 7);
@@ -2666,7 +2666,7 @@ int main(void)
 			tracer.renderWaterReflections(camera, kGroundHeight, usePathTracing);
 			reflectionsForPathTracing = usePathTracing;
 			glBindTexture(GL_TEXTURE_2D, reflectionTextureID);
-			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kTraceWidth, kTraceHeight, 0, GL_RGB, GL_FLOAT,
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kReflectionWidth, kReflectionHeight, 0, GL_RGB, GL_FLOAT,
 				tracer.waterReflections().data());
 			reflectionsOutOfDate = false;
 		}

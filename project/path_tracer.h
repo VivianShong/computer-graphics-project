@@ -19,6 +19,7 @@
 
 // ---------------------------------------------------------------- settings
 
+static const int kReflectionWidth = 320, kReflectionHeight = 240;   // traced water reflections (scaled up)
 static const int kTraceWidth = 800;        // traced image size (scaled up to the window)
 static const int kTraceHeight = 600;
 static const int kMaxBounces = 1;          // diffuse bounces after the first hit
@@ -476,7 +477,7 @@ public:
 		}
 		for (std::thread &worker : workers) worker.join();
 	}
-	// kTraceWidth x kTraceHeight linear HDR colour, bottom row first
+	// kReflectionWidth x kReflectionHeight linear HDR colour, bottom row first
 	const std::vector<glm::vec3> &waterReflections() const { return reflections_; }
 
 private:
@@ -826,20 +827,21 @@ private:
 		glm::vec3 right = glm::normalize(glm::cross(camera.forward, camera.up));
 		glm::vec3 cameraUp = glm::cross(right, camera.forward);
 		float tanHalf = std::tan(glm::radians(camera.fovYDegrees) * 0.5f);
-		for (int y = firstRow; y < kTraceHeight; y += rowStep) {
-			for (int x = 0; x < kTraceWidth; ++x) {
-				float px = ((x + 0.5f) / kTraceWidth * 2.0f - 1.0f) * tanHalf * camera.aspect;
-				float py = ((y + 0.5f) / kTraceHeight * 2.0f - 1.0f) * tanHalf;
+		for (int y = firstRow; y < kReflectionHeight; y += rowStep) {
+			for (int x = 0; x < kReflectionWidth; ++x) {
+				float px = ((x + 0.5f) / kReflectionWidth * 2.0f - 1.0f) * tanHalf * camera.aspect;
+				float py = ((y + 0.5f) / kReflectionHeight * 2.0f - 1.0f) * tanHalf;
 				glm::vec3 direction = glm::normalize(camera.forward + right * px + cameraUp * py);
 				float t = (waterHeight - camera.position.y) / direction.y;
 				glm::vec3 c(0.0f);
-				bool traced = skipTracedPixels && image_[y * kTraceWidth + x].a >= 1.0f;
+				int tracedPixel = (y * kTraceHeight / kReflectionHeight) * kTraceWidth + x * kTraceWidth / kReflectionWidth;
+				bool traced = skipTracedPixels && image_[tracedPixel].a >= 1.0f;
 				if (!traced && direction.y < 0.0f && t > 0.0f) {
 					glm::vec3 point = camera.position + direction * t;
 					c = reflectedColor({point + up * kSurfaceOffset, glm::reflect(direction, up)});
 					if (!(std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b))) c = glm::vec3(0.0f);
 				}
-				reflections_[y * kTraceWidth + x] = c;
+				reflections_[y * kReflectionWidth + x] = c;
 			}
 		}
 	}
@@ -873,7 +875,7 @@ private:
 	std::vector<glm::vec3> underSum_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
 	std::vector<glm::vec3> under_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
 	int samples_ = 0;
-	std::vector<glm::vec3> reflections_ = std::vector<glm::vec3>(kTraceWidth * kTraceHeight, glm::vec3(0.0f));
+	std::vector<glm::vec3> reflections_ = std::vector<glm::vec3>(kReflectionWidth * kReflectionHeight, glm::vec3(0.0f));
 };
 
 #endif
