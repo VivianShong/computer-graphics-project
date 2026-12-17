@@ -25,7 +25,7 @@ static const int kMaxBounces = 1;          // diffuse bounces after the first hi
 static const int kBounceSamples = 3;       // bounce paths averaged per pixel each frame (less noise, slower)
 static const float kBounceClamp = 0.15f;   // max brightness of one bounced-light sample (no bright dots)
 static const float kAmbientLight = 0.1f;   // same global ambient as the OpenGL shaders
-static const float kGlowStrength = 0.15f;  // glowing caps, as glowStrength in mushroom.frag
+static const float kGlowStrength = 1.65f;  // glowing caps, as glowStrength in mushroom.frag
 static const float kWaterReflectance = 0.02f;  // water's reflection looking straight down (real water: 0.02),
                                                // rising to 1 at grazing angles (Fresnel)
 // Under the water: a sandy seabed kSeabedDepth down, seen through the surface (refracted). The
@@ -509,6 +509,9 @@ private:
 		if (!(glm::dot(surface.normal, surface.faceNormal) > 0.0f)) surface.normal = surface.faceNormal;
 		glm::vec2 uv = tri.t0 * w + tri.t1 * best.u + tri.t2 * best.v;
 		surface.albedo = tri.texture >= 0 ? glm::vec3(textures_[tri.texture].sample(uv)) : tri.color;
+		// Glowing caps: their own cap colour, with the texture's brightness as detail (as mushroom.frag)
+		if (tri.texture == 0 && tri.glow > 0.0f)
+			surface.albedo = tri.color * (0.32f + 1.8f * glm::dot(surface.albedo, glm::vec3(0.25f, 0.55f, 0.20f)));
 		surface.water = tri.water;
 		surface.glow = tri.glow;
 		surface.character = hitBvh == &characterBvh_;

@@ -113,7 +113,7 @@ vec3 directLight(vec3 p, vec3 N)
 }
 
 // Mycena chlorophos glows: caps (alpha = 1) give off a little light of their own
-const float glowStrength = 0.15;
+const float glowStrength = 1.65;
 
 void main()
 {
@@ -124,6 +124,11 @@ void main()
 	vec3 surfaceColor = uv.x < 0.0 ? color.rgb : texture(textureSampler, uv).rgb;
 	// Colours are given in sRGB; lighting is done in linear space
 	vec3 baseColor = pow(surfaceColor, vec3(2.2));
+	// Textured caps: their own cap colour, with the texture's brightness as detail
+	if (uv.x >= 0.0) {
+		float detail = dot(baseColor, vec3(0.25, 0.55, 0.20));
+		baseColor = pow(color.rgb, vec3(2.2)) * (0.32 + 1.8 * detail);
+	}
 
 	// Lighting
 	vec3 normal = normalize(worldNormal);

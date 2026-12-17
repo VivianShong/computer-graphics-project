@@ -440,14 +440,14 @@ struct ShadowMapArray {
 static const glm::vec3 botCentre(0.0f, 32.0f, 0.0f);
 // Fixed camera position: raised and pulled back so a horizontal view shows the
 // character in the lower half of the screen
-static const glm::vec3 kEyeCenter(0.0f, 80.0f, 250.0f);
+static const glm::vec3 kEyeCenter(0.0f, 60.0f, 250.0f);
 static const glm::vec3 kUp(0.0f, 1.0f, 0.0f);
 static const float kFoV = 45.0f;
 static const float kZNear = 10.0f;
 static const float kZFar = 30000.0f;
 
 // Lighting: a point light inside the character's cap (it follows the Head joint)
-static const glm::vec3 kLightIntensity(3e4f, 3e4f, 3e4f);
+static const glm::vec3 kLightIntensity(1.7e4f, 3.0e4f, 3.4e4f);
 static const glm::vec3 kCapLightOffset(0.0f, 10.0f, 0.0f);   // from the Head joint up into the cap
 static const float kLightRange = 100.0f;   // path tracer: the light fades out by this distance
 static const glm::vec3 kSkylineShift(0.0f, 0.5f, 0.0f);   // must match skylineShift in box.vert
@@ -480,7 +480,7 @@ static const glm::vec3 kGroundColor(0.0f, 0.2f, 0.9f);
 static const float cameraStepDegrees = 1.0f;
 static const float maxCameraPitch = 80.0f;   // stop before looking straight down/up
 static float cameraYaw = 0.0f;               // Left/Right
-static float cameraPitch = 10.0f;             // Up/Down
+static float cameraPitch = 15.0f;             // Up/Down
 
 static const bool usePathTracing = false;
 static bool useTracedReflections = true;
@@ -524,7 +524,7 @@ static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +1
 // Path tracer: lights under the centre of each lamp's cap, in a small ring around the stem
 // (a light on the stem's axis would be inside the stem and blocked by it)
 static const glm::vec3 kLampLightIntensity = glm::vec3(0.3f, 1.0f, 0.95f) * 4e4f;   // per lamp, shared by its ring
-static const float kLampLightRange = 200.0f;
+static const float kLampLightRange = 300.0f;
 static const int kLampLightCount = 2;          // lights in each ring
 static const float kLampLightRing = 0.3f;      // ring radius, in cap radii
 static const float kLampLightDrop = 0.4f;      // below the stem top, in cap heights (the rim is at 0.3)
