@@ -501,6 +501,10 @@ static const float kRunDistancePerSpeed = 60.0f;    // units per second for each
 static const float kTurnStepDegrees = 90.0f;        // each A/D press turns this far
 static const float kTurnDegreesPerSecond = 360.0f;  // how fast the turn plays out
 static float targetHeadingDegrees = 0.0f;           // where A/D presses have asked to face
+// Collision: the character stops this far short of a mushroom or tree, tested at these fractions
+// of its height (low enough for small mushrooms, above the reeds)
+static const float kCollisionMargin = 2.0f;
+static const float kCollisionHeights[] = {0.4f, 0.7f, 0.95f};
 // Boardwalk: flat wooden planks across the path, with small gaps. The spacing is adjusted
 // slightly so a whole number of planks fits each tile, keeping it even where the tiles join.
 static const float kPlankLength = 16.0f;        // along the path
@@ -1990,6 +1994,39 @@ static glm::vec3 wrapToTile(glm::vec3 p) {
 	return p;
 }
 
+// How far the character reaches: from its soles (bottom) to the top of its cap, and out from its
+// vertical axis (radius), in the standing pose
+struct Footprint {
+	float bottom, top, radius;
+};
+
+static Footprint characterFootprint(Character &bot) {
+	Footprint f = {FLT_MAX, -FLT_MAX, 0.0f};
+	for (const RtTriangle &t : bot.tracedTriangles(glm::mat4(1.0f), 1)) {
+		for (const glm::vec3 &p : {t.p0, t.p1, t.p2}) {
+			f.bottom = std::min(f.bottom, p.y);
+			f.top = std::max(f.top, p.y);
+			f.radius = std::max(f.radius, glm::length(glm::vec2(p.x, p.z)));
+		}
+	}
+	return f;
+}
+
+// Whether the character at `position` (scene space) can move `distance` along `direction` without
+// running into the traced mushrooms and trees: rays fanned ahead from its axis at a few heights
+static bool pathClear(const PathTracer &tracer, const Footprint &f, const glm::vec3 &position,
+	const glm::vec3 &direction, float distance) {
+	glm::vec3 side = glm::normalize(glm::cross(direction, kUp)) * f.radius;
+	glm::vec3 ahead = direction * (distance + f.radius + kCollisionMargin);
+	for (float height : kCollisionHeights) {
+		glm::vec3 from(position.x, glm::mix(f.bottom, f.top, height), position.z);
+		for (float s : {-1.0f, 0.0f, 1.0f}) {
+			if (!tracer.visible(from, from + ahead + side * s)) return false;
+		}
+	}
+	return true;
+}
+
 // Lamp lights for the OpenGL character: one light per lamp in range, at the centre of its ring,
 // dimmed by the fraction of the ring's lights that shadow rays from `from` reach through the
 // traced ground and mushrooms
@@ -2165,6 +2202,7 @@ int main(void)
 	float standingLift = jogFootHeight - bot.lowestFootHeight();
 	const glm::mat4 runningModel = botModel;
 	bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift, 0.0f)) * runningModel;
+	const Footprint footprint = characterFootprint(bot);
 
 	Mushrooms mushrooms;
 	mushrooms.initialize(kGroundHeight);
@@ -2267,7 +2305,8 @@ int main(void)
 		if (isRunning) {
 			glm::vec3 forward(worldToSceneRotation * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f));
 			float distance = moveDirection * deltaTime * runSpeed * kRunDistancePerSpeed;
-			playerPosition = wrapToTile(playerPosition + forward * distance);
+			if (distance != 0.0f && pathClear(tracer, footprint, playerPosition, forward * glm::sign(distance), std::fabs(distance)))
+				playerPosition = wrapToTile(playerPosition + forward * distance);
 		}
 		glm::mat4 worldToScene = glm::translate(glm::mat4(1.0f), playerPosition) * worldToSceneRotation;
 		glm::mat4 sceneToWorld = glm::inverse(worldToScene);
