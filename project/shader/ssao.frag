@@ -1,14 +1,14 @@
 #version 330 core
 
-// Screen-space ambient occlusion (as on the scene branch): darkens pixels with nearer surfaces
-// around them, judged from the depth buffer alone
+// Screen-space ambient occlusion and bloom (as on the scene branch): darkens pixels with nearer
+// surfaces around them, judged from the depth buffer alone, and adds glow around bright pixels
 in vec2 uv;
 out vec3 result;
 
 uniform sampler2D sceneColor;
 uniform sampler2D sceneDepth;
 uniform vec3 camera;      // near, far, tan(vertical field of view / 2)
-uniform bool occlusion;   // O toggles it
+uniform sampler2D glowMap;   // the bright parts at a quarter size, with mipmaps for blurring
 
 const float worldRadius = 6.0;     // how far around a point to look, in scene units
 const float maxDistance = 850.0;   // no occlusion further from the camera than this
@@ -40,7 +40,11 @@ float ambientOcclusion(float z, vec2 pixel)
 void main()
 {
 	result = texture(sceneColor, uv).rgb;
-	if (!occlusion) return;
 	float z = viewDepth(uv);
 	if (z < maxDistance) result *= ambientOcclusion(z, 1.0 / vec2(textureSize(sceneColor, 0)));
+	// Bloom: three blur widths, added so they never push a colour past white
+	vec3 light = 0.22 * textureLod(glowMap, uv, 1.1).rgb
+	           + 0.42 * textureLod(glowMap, uv, 2.4).rgb
+	           + 0.48 * textureLod(glowMap, uv, 3.8).rgb;
+	result += light * (1.0 - result);
 }
