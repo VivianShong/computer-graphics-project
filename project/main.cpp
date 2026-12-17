@@ -482,9 +482,7 @@ static const float maxCameraPitch = 80.0f;   // stop before looking straight dow
 static float cameraYaw = 0.0f;               // Left/Right
 static float cameraPitch = 10.0f;             // Up/Down
 
-// P toggles between path tracing and plain OpenGL, for comparison
-static bool usePathTracing = true;
-// R toggles OpenGL's water between ray-traced reflections and the sky only
+static const bool usePathTracing = false;
 static bool useTracedReflections = true;
 
 // Mushroom field: square tiles repeated in every direction, so it never ends and looks the same
@@ -1861,11 +1859,7 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 			cameraPitch = glm::max(cameraPitch - cameraStepDegrees, -maxCameraPitch);
 	}
 
-	if (key == GLFW_KEY_P && action == GLFW_PRESS)
-		usePathTracing = !usePathTracing;
 
-	if (key == GLFW_KEY_R && action == GLFW_PRESS)
-		useTracedReflections = !useTracedReflections;
 
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
