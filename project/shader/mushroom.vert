@@ -4,7 +4,9 @@ layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 vertexNormal;
 layout(location = 2) in vec4 vertexColor;
 layout(location = 3) in vec2 vertexUV;
-layout(location = 4) in vec4 vertexSway;   // small plants: pivot at their foot (xyz, tile space) and height (w); w = 0: fixed
+// Sway: pivot (xyz, tile space) and length (w). w > 0: a small plant the character pushes, pivot at
+// its foot; w < 0: moved by the wind, pivot where it is fixed (moss: top, lamps: foot); w = 0: fixed
+layout(location = 4) in vec4 vertexSway;
 
 out vec3 worldPosition;
 out vec3 worldNormal;
@@ -37,6 +39,22 @@ vec2 swayPush(vec3 foot, float height)
 	return push * swayLean * height;
 }
 
+// Wind: moss hanging from the trees swings like a pendulum, the tall lamps rock slightly; neighbours
+// move out of step, and gusts come and go
+uniform float time;
+const vec2 windDirection = vec2(0.93, 0.37);
+const float mossWind = 0.12;   // how far a strand's end moves, in strand lengths
+const float lampWind = 0.02;   // how far a lamp's cap moves, in lamp heights (its lights stay put)
+
+vec2 windPush(vec3 pivot, float span, float amount)
+{
+	float phase = dot(pivot.xz, vec2(0.031, 0.017));
+	float gust = 0.6 + 0.4 * sin(0.37 * time + 0.002 * pivot.x);
+	float swing = sin(1.7 * time + phase) + 0.35 * sin(3.1 * time + 2.3 * phase);
+	float across = 0.3 * sin(2.3 * time + 1.7 * phase);
+	return (windDirection * swing + vec2(-windDirection.y, windDirection.x) * across) * gust * span * amount;
+}
+
 void main() {
     vec3 position = vertexPosition;
     if (vertexSway.w > 0.0) {
@@ -44,6 +62,13 @@ void main() {
         float up = clamp((vertexPosition.y - vertexSway.y) / vertexSway.w, 0.0, 1.0);
         push *= up * up;   // the top moves most, the foot not at all
         position += vec3(push.x, -0.4 * length(push), push.y);   // leaning also lowers the top
+    } else if (vertexSway.w < 0.0) {
+        float span = -vertexSway.w;
+        float along = (vertexPosition.y - vertexSway.y) / span;   // < 0: hanging below its pivot (moss)
+        float reach = clamp(abs(along), 0.0, 1.0);
+        bool hanging = along < 0.0;
+        vec2 wind = windPush(vertexSway.xyz + tileOffset, span, hanging ? mossWind : lampWind);
+        position.xz += wind * (hanging ? reach : reach * reach);   // pendulum vs bending stem
     }
     // Lit in scene space: the tile's own space moved to where this copy is
     gl_Position = MVP * vec4(position, 1.0);

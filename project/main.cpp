@@ -528,6 +528,9 @@ static const float kReedHeight = 32.0f;                    // the tallest blades
 // Small plants sway when the character walks through them and don't block it: the reeds, and
 // mushrooms shorter than this (from their foot to the top of the cap)
 static const float kSwayMaxHeight = 30.0f;
+// Moss strands end at least this far above any mushroom cap below them
+static const float kMossCapClearance = 3.0f;
+static const float kMossWind = 0.12f;   // must match mossWind in mushroom.vert
 static const int kReedFans = 110;                          // tried per tile; those near paths are skipped
 static const float kReedPathClearance = 50.0f;
 static const glm::vec3 kReedColor(0.14f, 0.62f, 0.53f);    // sRGB
@@ -581,7 +584,10 @@ struct Mushrooms {
 		glm::vec3 normal;
 		glm::vec4 color;
 		glm::vec2 uv;      // texture coordinate; negative = untextured (gills use their colour)
-		glm::vec4 sway;    // plants that sway (mushroom.vert): pivot at their foot (xyz) and height (w); w = 0: fixed
+		// Sway (mushroom.vert): pivot (xyz) and length (w). w > 0: a small plant the character pushes,
+		// pivot at its foot; w < 0: moved by the wind, pivot where it is fixed (moss: top, lamps: foot);
+		// w = 0: fixed
+		glm::vec4 sway;
 	};
 	struct Shape {
 		float stemHeight, stemRadius, capRadius, capHeight, bend, glow;
@@ -777,7 +783,9 @@ struct Mushrooms {
 			Shape s = lampShape(rng);
 			glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(position.x, groundHeight, position.y));
 			transform = glm::rotate(transform, glm::radians(lean(rng)), glm::vec3(0.0f, 0.0f, 1.0f));
+			size_t first = vertices.size();
 			addMushroom(s, transform, vertices, indices);
+			setSway(vertices, first, glm::vec4(position.x, groundHeight, position.y, -(s.stemHeight + s.capHeight)));   // wind
 			for (int k = 0; k < kLampLightCount; ++k) {
 				float angle = 2.0f * glm::pi<float>() * k / kLampLightCount;
 				glm::vec3 light(kLampLightRing * s.capRadius * cos(angle), s.stemHeight - kLampLightDrop * s.capHeight,
@@ -905,7 +913,9 @@ struct Mushrooms {
 			for (int k = 0; k < 4; ++k) {
 				glm::vec3 p = glm::mix(joint, end, unit(rng));
 				float hang = 40.0f + 85.0f * unit(rng);
+				size_t first = vertices.size();
 				addLimb({p, p - kUp * 33.0f + dir * 4.0f, p - kUp * hang}, {2.0f, 1.3f, 0.2f}, leaf, 4, vertices, indices);
+				setSway(vertices, first, glm::vec4(p, -hang));   // swings in the wind from where it hangs
 			}
 		}
 	}
@@ -943,6 +953,47 @@ struct Mushrooms {
 		addReeds(waterHeight, rng, unit, vertices, indices);
 	}
 
+	// Moss strands that would hang into a mushroom cap (in this tile or the next, allowing for their
+	// swing in the wind) are shortened to end just above it. Caps are the textured vertices.
+	static void keepMossAboveCaps(std::vector<Vertex> &vertices) {
+		std::vector<glm::vec3> caps;
+		for (const Vertex &v : vertices) {
+			if (v.uv.x >= 0.0f) caps.push_back(v.position);
+		}
+		size_t first = 0;
+		while (first < vertices.size()) {
+			size_t last = first + 1;
+			while (last < vertices.size() && vertices[last].sway == vertices[first].sway) ++last;
+			shortenStrand(vertices, first, last, caps);
+			first = last;
+		}
+	}
+
+	// Vertices [first, last) share one sway; if they are a moss strand (hanging below its pivot)
+	// over a cap, squash it upwards towards its pivot to end above the cap
+	static void shortenStrand(std::vector<Vertex> &vertices, size_t first, size_t last, const std::vector<glm::vec3> &caps) {
+		float hang = -vertices[first].sway.w;
+		if (hang <= 0.0f) return;
+		glm::vec3 top(vertices[first].sway);
+		float lowest = top.y;
+		for (size_t v = first; v < last; ++v) lowest = std::min(lowest, vertices[v].position.y);
+		if (lowest > top.y - 0.5f * hang) return;   // a lamp (pivot at its foot), not moss
+		float reach = 6.0f + kMossWind * hang;      // the strand's bend and radius, and its swing
+		float highestCap = -FLT_MAX;
+		for (const glm::vec3 &c : caps) {
+			glm::vec2 d = glm::vec2(c.x, c.z) - glm::vec2(top.x, top.z);
+			d -= kTileSize * glm::round(d / kTileSize);   // the nearest tile copy
+			if (glm::length(d) < reach && c.y < top.y && c.y > lowest - kMossCapClearance) highestCap = std::max(highestCap, c.y);
+		}
+		if (highestCap == -FLT_MAX) return;
+		float newHang = std::max(top.y - (highestCap + kMossCapClearance), 1.0f);
+		float scale = newHang / hang;
+		for (size_t v = first; v < last; ++v) {
+			vertices[v].position.y = top.y - (top.y - vertices[v].position.y) * scale;
+			vertices[v].sway.w = -newHang;
+		}
+	}
+
 	// Clusters of mushrooms spread evenly over the tile, off the paths
 	static void buildScene(float groundHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
 		std::mt19937 rng(kMushroomSeed);
@@ -978,6 +1029,7 @@ struct Mushrooms {
 		buildScene(groundHeight, vertices, indices);
 		buildLamps(groundHeight, vertices, indices, lampLights);
 		buildBoardwalk(groundHeight, vertices, indices);
+		keepMossAboveCaps(vertices);
 		indexCount = static_cast<GLsizei>(indices.size());
 		meshVertices = vertices;
 		meshIndices = indices;
@@ -2369,6 +2421,7 @@ int main(void)
 		std::vector<glm::vec3> reedTrail = reedSway.uniforms(float(now));
 		glUseProgram(mushrooms.programID);
 		glUniform3fv(glGetUniformLocation(mushrooms.programID, "reedTrail"), ReedSway::kSamples, &reedTrail[0][0]);
+		glUniform1f(glGetUniformLocation(mushrooms.programID, "time"), float(now));   // wind
 		glm::mat4 worldToScene = glm::translate(glm::mat4(1.0f), playerPosition) * worldToSceneRotation;
 		glm::mat4 sceneToWorld = glm::inverse(worldToScene);
 		if (isRunning || standingWeight != previousWeight || stepping) {
@@ -2431,6 +2484,9 @@ int main(void)
 				for (int k = -kTileCopies; k <= kTileCopies; ++k) {
 					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
 					if (tileReaches(offset, light, range)) {
+						// The tile copy's offset, so plants sway here exactly as in the main pass
+						glUseProgram(mushrooms.programID);
+						glUniform3fv(glGetUniformLocation(mushrooms.programID, "tileOffset"), 1, &offset[0]);
 						mushrooms.render(lightMatrix * glm::translate(glm::mat4(1.0f), offset));
 					}
 				}

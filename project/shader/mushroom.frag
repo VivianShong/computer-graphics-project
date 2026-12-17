@@ -34,6 +34,10 @@ uniform int lampShadowLayers[kMaxLamps];
 uniform float lampShadowNear;
 uniform float lampShadowFar;
 const float lampShadowBias = 1.0;
+// Shadows are tested from a point moved out along the surface normal, more where the light grazes
+// the surface, so a surface lit at a shallow angle (a stem next to a lamp's lights or the cap
+// light) doesn't shadow itself
+const float shadowNormalOffset = 1.5;
 
 const vec3 ambientLight = vec3(0.1, 0.1, 0.1);
 const float pi = 3.1415926;
@@ -104,11 +108,18 @@ float lampShadow(vec3 p, int layer)
 	return 1.0;
 }
 
+vec3 shadowPoint(vec3 p, vec3 N, vec3 light)
+{
+	float facing = clamp(dot(N, normalize(light - p)), 0.0, 1.0);
+	return p + N * shadowNormalOffset * (1.0 - facing);
+}
+
 vec3 directLight(vec3 p, vec3 N)
 {
-	vec3 light = pointLight(p, N, lightPosition, lightIntensity, lightRange) * capShadow(p);
+	vec3 light = pointLight(p, N, lightPosition, lightIntensity, lightRange) * capShadow(shadowPoint(p, N, lightPosition));
 	for (int i = 0; i < lampCount; ++i)
-		light += pointLight(p, N, lampPositions[i], lampIntensity, lampRange) * lampShadow(p, lampShadowLayers[i]);
+		light += pointLight(p, N, lampPositions[i], lampIntensity, lampRange) *
+			lampShadow(shadowPoint(p, N, lampPositions[i]), lampShadowLayers[i]);
 	return light;
 }
 
