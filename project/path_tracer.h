@@ -31,7 +31,7 @@ static const float kWaterReflectance = 0.02f;  // water's reflection looking str
 // Under the water: a sandy seabed kSeabedDepth down, seen through the surface (refracted). The
 // water absorbs light per unit travelled (red most) and scatters some back in its own colour.
 static const float kWaterIor = 1.33f;
-static const float kSeabedDepth = 20.0f;
+static const float kSeabedDepth = 10.0f;   // shallow: the character stands on it with its knees above the water
 static const glm::vec3 kWaterAbsorption(0.06f, 0.025f, 0.015f);
 static const glm::vec3 kWaterScatter(0.02f, 0.12f, 0.18f);   // linear
 static const glm::vec3 kSeabedDark(0.22f, 0.17f, 0.1f);      // linear sand colours

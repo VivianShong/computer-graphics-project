@@ -17,6 +17,7 @@
 
 #include "path_tracer.h"
 #include "trace_display.h"
+#include "refraction_target.h"
 
 #include <algorithm>
 #include <cassert>
@@ -505,6 +506,9 @@ static float targetHeadingDegrees = 0.0f;           // where A/D presses have as
 // of its height (low enough for small mushrooms, above the reeds)
 static const float kCollisionMargin = 2.0f;
 static const float kCollisionHeights[] = {0.4f, 0.7f, 0.95f};
+// Standing: on the boardwalk the soles rest on the planks, elsewhere on the seabed; the character
+// steps between the two at this speed (units per second)
+static const float kStepSpeed = 60.0f;
 // Boardwalk: flat wooden planks across the path, with small gaps. The spacing is adjusted
 // slightly so a whole number of planks fits each tile, keeping it even where the tiles join.
 static const float kPlankLength = 16.0f;        // along the path
@@ -1994,6 +1998,16 @@ static glm::vec3 wrapToTile(glm::vec3 p) {
 	return p;
 }
 
+// Whether the scene point p is on a boardwalk's planks
+static bool onBoardwalk(const glm::vec3 &p) {
+	return Mushrooms::distanceToPaths(glm::vec2(p.x, p.z)) <= kPlankHalfWidth;
+}
+
+// How far above the seabed the character's soles rest at p: the planks' top or the seabed itself
+static float standingHeight(const glm::vec3 &p) {
+	return onBoardwalk(p) ? kSeabedDepth + kPlankThickness : 0.0f;
+}
+
 // How far the character reaches: from its soles (bottom) to the top of its cap, and out from its
 // vertical axis (radius), in the standing pose
 struct Footprint {
@@ -2079,6 +2093,11 @@ static void setFrameLights(GLuint program, const glm::vec3 &capLight, const glm:
 	glUseProgram(program);
 	glUniform3fv(glGetUniformLocation(program, "lightPosition"), 1, &capLight[0]);
 	glUniformMatrix4fv(glGetUniformLocation(program, "lightMatrix"), 1, GL_FALSE, &lightMatrix[0][0]);
+}
+
+static void setUnderwaterPass(GLuint program, bool underwaterPass) {
+	glUseProgram(program);
+	glUniform1i(glGetUniformLocation(program, "underwaterPass"), underwaterPass);
 }
 
 // While drawing into the shadow map, its unit (1) is empty, so shadowMap points at unit 0 instead
@@ -2184,6 +2203,7 @@ int main(void)
 	bot.initialize();
 	glUseProgram(bot.programID);
 	glUniform1f(glGetUniformLocation(bot.programID, "lightRange"), kLightRange);
+	glUniform1f(glGetUniformLocation(bot.programID, "waterHeight"), kGroundHeight);
 
 	// Applied bottom to top: move centre to origin, turn around, move back
 	glm::mat4 botModel(1.0f);
@@ -2200,9 +2220,15 @@ int main(void)
 	}
 	bot.updateStandingPose();
 	float standingLift = jogFootHeight - bot.lowestFootHeight();
-	const glm::mat4 runningModel = botModel;
+	// Lowered so its soles rest on the seabed, kSeabedDepth under the water
+	bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift, 0.0f)) * botModel;
+	const Footprint dryFootprint = characterFootprint(bot);
+	const float sink = dryFootprint.bottom - (kGroundHeight - kSeabedDepth);
+	const glm::mat4 runningModel = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -sink, 0.0f)) * botModel;
 	bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift, 0.0f)) * runningModel;
-	const Footprint footprint = characterFootprint(bot);
+	const Footprint footprint = {dryFootprint.bottom - sink, dryFootprint.top - sink, dryFootprint.radius};
+	// It starts at the scene's origin, on the boardwalk
+	bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift + standingHeight(glm::vec3(0.0f)), 0.0f)) * runningModel;
 
 	Mushrooms mushrooms;
 	mushrooms.initialize(kGroundHeight);
@@ -2253,6 +2279,8 @@ int main(void)
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kTraceWidth, kTraceHeight, 0, GL_RGB, GL_FLOAT, tracer.waterReflections().data());
 	glUseProgram(ground.programID);
 	glUniform1i(glGetUniformLocation(ground.programID, "reflectionSampler"), 4);
+	glUniform1i(glGetUniformLocation(ground.programID, "refractionSampler"), 7);
+	RefractionTarget refraction;
 	bool reflectionsOutOfDate = true;
 	bool reflectionsForPathTracing = true;   // which mode they were traced for
 	float tracedYaw = cameraYaw, tracedPitch = cameraPitch;
@@ -2261,6 +2289,7 @@ int main(void)
 	// The player's position in the scene (kept inside the first tile) and heading (0 = down the
 	// path, along -z), and the values the traced samples were made with
 	glm::vec3 playerPosition(0.0f), tracedPosition(0.0f);
+	float soleLift = standingHeight(playerPosition);   // how far the soles are above the seabed
 	float heading = 0.0f, tracedHeading = 0.0f;
 	bool characterMoved = true;   // the path tracer's copy of the character is out of date
 
@@ -2305,15 +2334,21 @@ int main(void)
 		if (isRunning) {
 			glm::vec3 forward(worldToSceneRotation * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f));
 			float distance = moveDirection * deltaTime * runSpeed * kRunDistancePerSpeed;
-			if (distance != 0.0f && pathClear(tracer, footprint, playerPosition, forward * glm::sign(distance), std::fabs(distance)))
+			Footprint standing = {footprint.bottom + soleLift, footprint.top + soleLift, footprint.radius};
+			if (distance != 0.0f && pathClear(tracer, standing, playerPosition, forward * glm::sign(distance), std::fabs(distance)))
 				playerPosition = wrapToTile(playerPosition + forward * distance);
 		}
+		// Step up onto the planks or down onto the seabed
+		float liftLeft = standingHeight(playerPosition) - soleLift;
+		float liftStep = kStepSpeed * deltaTime;
+		bool stepping = liftLeft != 0.0f;
+		soleLift = std::fabs(liftLeft) <= liftStep ? soleLift + liftLeft : soleLift + glm::sign(liftLeft) * liftStep;
 		glm::mat4 worldToScene = glm::translate(glm::mat4(1.0f), playerPosition) * worldToSceneRotation;
 		glm::mat4 sceneToWorld = glm::inverse(worldToScene);
-		if (isRunning || standingWeight != previousWeight) {
+		if (isRunning || standingWeight != previousWeight || stepping) {
 			float smoothWeight = glm::smoothstep(0.0f, 1.0f, standingWeight);
 			bot.updateBlended(animTime, smoothWeight);
-			bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift * smoothWeight, 0.0f)) * runningModel;
+			bot.modelMatrix = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, standingLift * smoothWeight + soleLift, 0.0f)) * runningModel;
 		}
 
 		// Follow the window's size, so resizing doesn't stretch the picture
@@ -2439,6 +2474,21 @@ int main(void)
 		glActiveTexture(GL_TEXTURE4);
 		glBindTexture(GL_TEXTURE_2D, reflectionTextureID);
 		glActiveTexture(GL_TEXTURE0);
+		// The character's lamp lights, then its parts under the water drawn offscreen, for the
+		// water to show them refracted
+		glm::vec3 head(worldToScene * glm::vec4(bot.jointWorldPosition("Head"), 1.0f));
+		characterLamps(tracer, mushrooms.lampLights, head, lampPositions, lampIntensities);
+		for (glm::vec3 &position : lampPositions) position = glm::vec3(sceneToWorld * glm::vec4(position, 1.0f));
+		bot.setLamps(lampPositions, lampIntensities, kCharacterLampRange);
+		if (refraction.begin(framebufferWidth, framebufferHeight)) {
+			setUnderwaterPass(bot.programID, true);
+			bot.render(viewProjection, capLight, kLightIntensity);
+			setUnderwaterPass(bot.programID, false);
+		}
+		refraction.end();
+		glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, refraction.textureID);
+		glActiveTexture(GL_TEXTURE0);
 		glm::vec2 viewportSize(framebufferWidth, framebufferHeight);
 		glUseProgram(ground.programID);
 		glUniform3fv(glGetUniformLocation(ground.programID, "cameraPosition"), 1, &sceneCamera[0]);
@@ -2469,10 +2519,6 @@ int main(void)
 			setDisplayRipples(display, tracer, camera, float(now), sceneCapLight, mushrooms.lampLights);
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		}
-		glm::vec3 head(worldToScene * glm::vec4(bot.jointWorldPosition("Head"), 1.0f));
-		characterLamps(tracer, mushrooms.lampLights, head, lampPositions, lampIntensities);
-		for (glm::vec3 &position : lampPositions) position = glm::vec3(sceneToWorld * glm::vec4(position, 1.0f));
-		bot.setLamps(lampPositions, lampIntensities, kCharacterLampRange);
 		bot.render(viewProjection, capLight, kLightIntensity);
 
 		glfwSwapBuffers(window);
@@ -2492,6 +2538,7 @@ int main(void)
 	bot.cleanup();
 	mushrooms.cleanup();
 	ground.cleanup();
+	refraction.cleanup();
 	capShadow.cleanup();
 	glDeleteTextures(1, &reflectionTextureID);
 	lampShadows.cleanup();

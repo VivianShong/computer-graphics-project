@@ -4,7 +4,7 @@ in vec3 worldPosition;
 in vec3 worldNormal;
 in vec2 uv;
 
-out vec3 finalColor;
+out vec4 finalColor;   // alpha 1 where drawn (the refraction pass reads it)
 
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
@@ -15,6 +15,9 @@ uniform bool depthPass;   // drawing into a shadow map
 // inside the character's cap)
 uniform vec3 shadowLightPosition;
 uniform float shadowClearance;
+// Refraction pass: only the parts under the water, for the water shader to show bent
+uniform bool underwaterPass;
+uniform float waterHeight;
 
 // Lamp mushroom lights; each intensity already includes how much of the lamp the character can
 // see (tested with traced shadow rays). They fade out by lampRange.
@@ -31,10 +34,12 @@ void main()
 	vec4 texel = texture(textureSampler, uv);
 	if (texel.a < 0.5)
 		discard;
+	if (underwaterPass && worldPosition.y > waterHeight)
+		discard;
 	if (depthPass) {
 		if (distance(worldPosition, shadowLightPosition) < shadowClearance)
 			discard;
-		finalColor = vec3(0.0);
+		finalColor = vec4(0.0);
 		return;
 	}
 	// Texture is sRGB; lighting is done in linear space
@@ -60,5 +65,5 @@ void main()
 	v = v / (1.0 + v);
 
 	// Gamma correction
-	finalColor = pow(v, vec3(1.0 / 2.2));
+	finalColor = vec4(pow(v, vec3(1.0 / 2.2)), 1.0);
 }

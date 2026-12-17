@@ -176,6 +176,8 @@ uniform float waterReflectance;   // looking straight down, rising to 1 at grazi
 uniform bool tracedReflections;
 uniform sampler2D reflectionSampler;
 uniform vec2 viewportSize;
+// The character's parts under the water, drawn beforehand (bot.frag's output, alpha 1 where drawn)
+uniform sampler2D refractionSampler;
 
 vec3 skyRadiance(vec3 d)
 {
@@ -207,6 +209,13 @@ const float waveSpeeds[kWaveCount] = float[](9.0, 7.0, 5.5, 4.0);
 const float waveSlopes[kWaveCount] = float[](0.035, 0.03, 0.025, 0.02);
 // How far (in screen fractions per unit of tilt) the ripples shift the traced reflections
 const float reflectionDistortion = 0.25;
+// The same for the character seen under the water (refraction bends it less)
+const float refractionDistortion = 0.05;
+// How much of the Fresnel reflection is kept, so what is under the surface shows through more
+const float reflectionStrength = 0.4;
+// How much of the water between the surface and the seabed is in front of the character's
+// submerged parts (less water: brighter, less tinted feet)
+const float characterWaterFraction = 0.2;
 
 vec3 waterNormal(vec2 xz)
 {
@@ -216,6 +225,19 @@ vec3 waterNormal(vec2 xz)
 		slope += waveDirections[i] * waveSlopes[i] * cos(k * (dot(waveDirections[i], xz) - waveSpeeds[i] * time));
 	}
 	return normalize(vec3(-slope.x, 1.0, -slope.y));
+}
+
+// What is under the surface here, with the character's submerged parts in front of the seabed:
+// shifted by the ripples, dimmed and tinted by the water between them and the surface
+vec3 withCharacter(vec3 under, vec3 normal, float pathLength, vec3 surfaceLight)
+{
+	vec2 refractionUV = gl_FragCoord.xy / viewportSize + normal.xz * refractionDistortion;
+	vec4 character = texture(refractionSampler, clamp(refractionUV, 0.0, 1.0));
+	if (character.a < 0.5) return under;
+	vec3 shown = pow(character.rgb, vec3(2.2));
+	vec3 lit = shown / max(1.0 - shown, vec3(1e-3));   // bot.frag's tone mapping undone
+	vec3 through = waterTransmittance(characterWaterFraction * pathLength);
+	return lit * through + waterScatter * (ambientLight + surfaceLight) * (1.0 - through);
 }
 
 void main()
@@ -229,8 +251,9 @@ void main()
 	vec3 through = waterTransmittance(pathLength);
 	vec3 under = seabedAlbedo(seabed.xz) * (ambientLight * waterTransmittance(seabedDepth) + light.seabed) * through +
 		waterScatter * (ambientLight + light.surface) * (1.0 - through);
+	under = withCharacter(under, normal, pathLength, light.surface);
 	float cosine = max(-dot(view, normal), 0.0);
-	float fresnel = waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0);
+	float fresnel = reflectionStrength * (waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0));
 	vec2 reflectionUV = gl_FragCoord.xy / viewportSize + normal.xz * reflectionDistortion;
 	vec3 reflection = tracedReflections ? texture(reflectionSampler, clamp(reflectionUV, 0.0, 1.0)).rgb
 		: skyRadiance(reflect(view, normal));
