@@ -528,8 +528,9 @@ static const float kTreePathClearance = 88.0f;             // no trunk this clos
 static const glm::vec3 kBarkColor(0.25f, 0.22f, 0.34f);    // sRGB
 static const glm::vec2 kLimbUV(-2.0f);                     // untextured, marked for grain in mushroom.frag
 static const float kReedHeight = 32.0f;                    // the tallest blades
-// Small plants sway when the character walks through them and don't block it: the reeds, and
-// mushrooms shorter than this (from their foot to the top of the cap)
+// Reeds and all mushrooms but the lamps sway when the character walks through them and don't block
+// it. Those shorter than this (from their foot to the top of the cap) and the reeds are also left
+// out of the traced reflections; the taller ones are reflected unswayed
 static const float kSwayMaxHeight = 30.0f;
 // Moss strands end at least this far above any mushroom cap below them
 static const float kMossCapClearance = 3.0f;
@@ -1047,7 +1048,7 @@ struct Mushrooms {
 				addMushroom(shape, transform, vertices, indices);
 				bakePool(glm::vec3(transform * glm::vec4(shape.bend, shape.stemHeight, 0.0f, 1.0f)), shape);
 				float height = shape.stemHeight + shape.capHeight;
-				if (height < kSwayMaxHeight) setSway(vertices, first, glm::vec4(p.x, groundHeight, p.y, height));
+				setSway(vertices, first, glm::vec4(p.x, groundHeight, p.y, height));
 			}
 		}
 	}
@@ -1950,12 +1951,16 @@ static std::vector<RtTriangle> groundTriangles() {
 }
 
 // Mushrooms: textured parts (caps) use `texture`, the rest their vertex colour
-static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::vector<RtTriangle> &triangles) {
+// blockingOnly: just what blocks the character (for collision), without the plants it pushes
+static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::vector<RtTriangle> &triangles,
+	bool blockingOnly) {
 	const std::vector<Mushrooms::Vertex> &v = mushrooms.meshVertices;
 	const std::vector<GLuint> &index = mushrooms.meshIndices;
 	for (size_t i = 0; i + 2 < index.size(); i += 3) {
 		const Mushrooms::Vertex &a = v[index[i]], &b = v[index[i + 1]], &c = v[index[i + 2]];
-		if (a.sway.w > 0.0f) continue;   // small plants: they sway (mushroom.vert) and don't block the character
+		bool pushed = a.sway.w > 0.0f;   // swayed by the character (mushroom.vert)
+		bool small = a.sway.w < kSwayMaxHeight || a.uv.x == kLimbUV.x;   // small mushrooms and reeds
+		if (pushed && (blockingOnly || small)) continue;
 		glm::vec4 color = (a.color + b.color + c.color) / 3.0f;   // rgb + glow amount
 		RtTriangle t = plainTriangle(a.position, b.position, c.position, a.normal, srgbToLinear(glm::vec3(color)));
 		t.n1 = b.normal;
@@ -2418,8 +2423,13 @@ int main(void)
 	tracer.setLampLights(mushrooms.lampLights, kLampLightIntensity / float(kLampLightCount), kLampLightRange);
 	tracer.setStaticScene(groundTriangles());
 	std::vector<RtTriangle> tileTriangles;
-	addMushroomTriangles(mushrooms, 0, tileTriangles);
+	addMushroomTriangles(mushrooms, 0, tileTriangles, false);
 	tracer.setTiledScene(tileTriangles, glm::vec2(kTileSize), glm::ivec2(kTracedTileCopies));
+	// For collision: only the trees, lamps and boardwalk (the character walks through the mushrooms)
+	PathTracer collision;
+	std::vector<RtTriangle> blockingTriangles;
+	addMushroomTriangles(mushrooms, 0, blockingTriangles, true);
+	collision.setTiledScene(blockingTriangles, glm::vec2(kTileSize), glm::ivec2(kTracedTileCopies));
 
 	TraceDisplay display;
 	display.initialize(displayVertPath, displayFragPath);
@@ -2493,7 +2503,7 @@ int main(void)
 			glm::vec3 forward(worldToSceneRotation * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f));
 			float distance = moveDirection * deltaTime * runSpeed * kRunDistancePerSpeed;
 			Footprint standing = {footprint.bottom + soleLift, footprint.top + soleLift, footprint.radius};
-			if (distance != 0.0f && pathClear(tracer, standing, playerPosition, forward * glm::sign(distance), std::fabs(distance)))
+			if (distance != 0.0f && pathClear(collision, standing, playerPosition, forward * glm::sign(distance), std::fabs(distance)))
 				playerPosition = wrapToTile(playerPosition + forward * distance);
 		}
 		// Step up onto the planks or down onto the seabed
