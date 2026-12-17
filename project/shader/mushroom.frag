@@ -5,10 +5,14 @@ in vec3 worldNormal;
 in vec4 color;
 in vec2 uv;           // negative = untextured (gills)
 
-out vec3 finalColor;
+out vec4 finalColor;   // alpha 1 where drawn (the refraction pass reads it)
 
 uniform sampler2D textureSampler;
 uniform bool depthPass;   // drawing into the shadow map
+// Refraction pass: only the parts under the water (stems, trunks, reeds down to the seabed), for
+// the water shader to show bent
+uniform bool underwaterPass;
+uniform float waterHeight;
 
 // Lights as in the path tracer: the cap light and the lamp lights near this tile, fading out by
 // their ranges
@@ -128,8 +132,10 @@ const float glowStrength = 1.65;
 
 void main()
 {
+	if (underwaterPass && worldPosition.y > waterHeight)
+		discard;
 	if (depthPass) {
-		finalColor = vec3(0.0);
+		finalColor = vec4(0.0);
 		return;
 	}
 	vec3 surfaceColor = uv.x < 0.0 ? color.rgb : texture(textureSampler, uv).rgb;
@@ -149,5 +155,5 @@ void main()
 	v = v / (1.0 + v);
 
 	// Gamma correction
-	finalColor = pow(v, vec3(1.0 / 2.2));
+	finalColor = vec4(pow(v, vec3(1.0 / 2.2)), 1.0);
 }

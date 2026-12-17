@@ -187,8 +187,11 @@ uniform float waterReflectance;   // looking straight down, rising to 1 at grazi
 uniform bool tracedReflections;
 uniform sampler2D reflectionSampler;
 uniform vec2 viewportSize;
-// The character's parts under the water, drawn beforehand (bot.frag's output, alpha 1 where drawn)
+// The character's and the plants' parts under the water, drawn beforehand (alpha 1 where drawn)
 uniform sampler2D refractionSampler;
+uniform sampler2D refractionDepthSampler;   // its depth, to find where a refracted ray meets them
+uniform float zNear, zFar;                  // the camera's, for turning that depth into distance
+const int refractionSteps = 16;             // steps along a refracted ray, from the surface to the seabed
 uniform mat4 sceneViewProjection;   // scene space to clip space, for finding where a point is on screen
 // How far rays bend going into the water: 0 = straight on, 1 = real water. Real water squashes the
 // character's submerged legs almost flat at this low camera angle, so they bend only partly.
@@ -240,19 +243,34 @@ vec3 waterNormal(vec2 xz)
 	return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 
-// What is under the surface here, with the character's submerged parts in front of the seabed.
-// They are looked up where the refracted ray reaches the seabed (where its feet stand), so they
-// are bent like the sand and line up with its shadows; dimmed and tinted by the water in front.
-vec3 withCharacter(vec3 under, vec3 seabed, float pathLength, vec3 surfaceLight)
+// Distance from the camera along its view axis, from a depth-buffer value
+float viewDistance(float depth)
 {
-	vec4 seabedClip = sceneViewProjection * vec4(seabed, 1.0);
-	vec2 refractionUV = seabedClip.xy / seabedClip.w * 0.5 + 0.5;
-	vec4 character = texture(refractionSampler, clamp(refractionUV, 0.0, 1.0));
-	if (character.a < 0.5) return under;
-	vec3 shown = pow(character.rgb, vec3(2.2));
-	vec3 lit = shown / max(1.0 - shown, vec3(1e-3));   // bot.frag's tone mapping undone
-	vec3 through = waterTransmittance(characterWaterFraction * pathLength);
-	return lit * through + waterScatter * (ambientLight + surfaceLight) * (1.0 - through);
+	return 2.0 * zNear * zFar / (zFar + zNear - (2.0 * depth - 1.0) * (zFar - zNear));
+}
+
+// What is under the surface here, with the submerged parts of the character and the plants in front
+// of the seabed: the refracted ray is followed in steps from the surface point p down to the seabed,
+// and the first step that is just behind something in the underwater image hits it (a step further
+// behind it only passes behind it). Dimmed and tinted by the water in front.
+vec3 withUnderwater(vec3 under, vec3 p, vec3 refracted, float pathLength, vec3 surfaceLight)
+{
+	float step = pathLength / float(refractionSteps);
+	for (int i = 1; i <= refractionSteps; ++i) {
+		vec4 clip = sceneViewProjection * vec4(p + refracted * (step * float(i)), 1.0);
+		vec3 ndc = clip.xyz / clip.w;
+		vec2 screen = ndc.xy * 0.5 + 0.5;
+		if (any(lessThan(screen, vec2(0.0))) || any(greaterThan(screen, vec2(1.0)))) break;
+		float behind = viewDistance(ndc.z * 0.5 + 0.5) - viewDistance(texture(refractionDepthSampler, screen).r);
+		if (behind < 0.0) continue;
+		if (behind > 1.5 * step + 1.0) continue;
+		vec4 hit = texture(refractionSampler, screen);
+		vec3 shown = pow(hit.rgb, vec3(2.2));
+		vec3 lit = shown / max(1.0 - shown, vec3(1e-3));   // the tone mapping undone
+		vec3 through = waterTransmittance(characterWaterFraction * pathLength);
+		return lit * through + waterScatter * (ambientLight + surfaceLight) * (1.0 - through);
+	}
+	return under;
 }
 
 void main()
@@ -266,7 +284,7 @@ void main()
 	vec3 through = waterTransmittance(pathLength);
 	vec3 under = seabedAlbedo(seabed.xz) * (ambientLight * waterTransmittance(seabedDepth) + light.seabed) * through +
 		waterScatter * (ambientLight + light.surface) * (1.0 - through);
-	under = withCharacter(under, seabed, pathLength, light.surface);
+	under = withUnderwater(under, worldPosition, refracted, pathLength, light.surface);
 	float cosine = max(-dot(view, normal), 0.0);
 	float fresnel = reflectionStrength * (waterReflectance + (1.0 - waterReflectance) * pow(1.0 - cosine, 5.0));
 	vec2 reflectionUV = gl_FragCoord.xy / viewportSize + normal.xz * reflectionDistortion;

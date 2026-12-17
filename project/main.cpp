@@ -723,8 +723,10 @@ struct Mushrooms {
 		};
 		// Stem: no texture, it uses its colour
 		UvFunction noUv = [](float, glm::vec2) { return glm::vec2(-1.0f); };
-		// Stem with a flared base, narrowing towards the cap
-		addLathe({{r * 1.6f, 0.0f}, {r * 1.15f, 0.06f * h}, {r, 0.3f * h}, {r * 0.9f, 0.7f * h}, {r * 0.8f, h}},
+		// Stem rooted on the seabed (kSeabedDepth under its foot at the water) with a flared base there,
+		// narrowing towards the cap
+		float sand = -kSeabedDepth;
+		addLathe({{r * 1.6f, sand}, {r * 1.15f, sand + 0.06f * h}, {r, 0.3f * h}, {r * 0.9f, 0.7f * h}, {r * 0.8f, h}},
 			glm::vec4(s.stemColor, 0.2f), transform, b, h, noUv, vertices, indices);
 		// Underside of the cap, from the stem out to the rim, with gills on it.
 		// The cap is bent as one piece (bendHeight = rim) so its rings stay lined up.
@@ -890,14 +892,17 @@ struct Mushrooms {
 		float r = 13.0f + 23.0f * unit(rng);
 		glm::vec3 bend = radial(6.28f * unit(rng)) * r;
 		glm::vec3 fork = base + kUp * (145.0f + 145.0f * unit(rng)) + bend;
-		addLimb({base, base + kUp * 40.0f, fork - bend * 0.4f - kUp * 65.0f, fork,
+		// Trunk and roots reach down to the seabed
+		float sand = kGroundHeight - kSeabedDepth;
+		addLimb({glm::vec3(base.x, sand, base.z), base, base + kUp * 40.0f, fork - bend * 0.4f - kUp * 65.0f, fork,
 			fork + kUp * 125.0f - bend, fork + kUp * 390.0f + bend},
-			{2.0f * r, r, 0.82f * r, 0.72f * r, 0.52f * r, 0.24f * r}, kBarkColor, 12, vertices, indices);
+			{2.0f * r, 2.0f * r, r, 0.82f * r, 0.72f * r, 0.52f * r, 0.24f * r}, kBarkColor, 12, vertices, indices);
 		for (int j = 0; j < 5; ++j) {
 			glm::vec3 dir = radial(1.257f * j + 0.7f * unit(rng));
 			// Root arching from the water into the trunk
-			addLimb({base + dir * 65.0f, base + dir * 32.0f + kUp * 18.0f, base + kUp * 65.0f},
-				{3.0f, 0.44f * r, 0.65f * r}, kBarkColor, 5, vertices, indices);
+			glm::vec3 rootEnd = base + dir * 65.0f;
+			addLimb({glm::vec3(rootEnd.x, sand, rootEnd.z), rootEnd, base + dir * 32.0f + kUp * 18.0f, base + kUp * 65.0f},
+				{3.0f, 3.0f, 0.44f * r, 0.65f * r}, kBarkColor, 5, vertices, indices);
 			// Branch from higher up the trunk, sagging in the middle and turning up at the end
 			glm::vec3 start = fork + kUp * (29.0f * j);
 			float reach = 95.0f + 84.0f * unit(rng);
@@ -932,8 +937,9 @@ struct Mushrooms {
 			for (int j = 0; j < 9; ++j) {
 				glm::vec3 dir = radial(2.4f * j);
 				float h = 9.0f + 23.0f * unit(rng);
-				addLimb({p, p + dir * 6.0f + kUp * (0.55f * h), p + dir * 17.0f + kUp * h},
-					{1.0f, 2.4f, 0.08f}, kReedColor, 3, vertices, indices);
+				// From the seabed up through the water, then fanning out
+				addLimb({glm::vec3(p.x, waterHeight - kSeabedDepth, p.z), p, p + dir * 6.0f + kUp * (0.55f * h), p + dir * 17.0f + kUp * h},
+					{1.0f, 1.0f, 2.4f, 0.08f}, kReedColor, 3, vertices, indices);
 			}
 			setSway(vertices, first, glm::vec4(p, kReedHeight));
 		}
@@ -2304,6 +2310,8 @@ int main(void)
 
 	Mushrooms mushrooms;
 	mushrooms.initialize(kGroundHeight);
+	glUseProgram(mushrooms.programID);
+	glUniform1f(glGetUniformLocation(mushrooms.programID, "waterHeight"), kGroundHeight);
 
 	// OpenGL draws the ground under the tiles it draws (all of them without path tracing, else the
 	// ones past the traced tiles), one tile at a time in scene space, like the mushrooms
@@ -2352,6 +2360,9 @@ int main(void)
 	glUseProgram(ground.programID);
 	glUniform1i(glGetUniformLocation(ground.programID, "reflectionSampler"), 4);
 	glUniform1i(glGetUniformLocation(ground.programID, "refractionSampler"), 7);
+	glUniform1i(glGetUniformLocation(ground.programID, "refractionDepthSampler"), 8);
+	glUniform1f(glGetUniformLocation(ground.programID, "zNear"), kZNear);
+	glUniform1f(glGetUniformLocation(ground.programID, "zFar"), kZFar);
 	RefractionTarget refraction;
 	bool reflectionsOutOfDate = true;
 	bool reflectionsForPathTracing = true;   // which mode they were traced for
@@ -2566,10 +2577,23 @@ int main(void)
 			setUnderwaterPass(bot.programID, true);
 			bot.render(viewProjection, capLight, kLightIntensity);
 			setUnderwaterPass(bot.programID, false);
+			// The plants' stems, trunks and reeds under the water, in the tiles around the character
+			// (further away the water reflects nearly everything)
+			setUnderwaterPass(mushrooms.programID, true);
+			for (int i = -kTracedTileCopies; i <= kTracedTileCopies; ++i) {
+				for (int k = -kTracedTileCopies; k <= kTracedTileCopies; ++k) {
+					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
+					setTileLamps(mushrooms.programID, offset, offset, lamps, shadowedLights);
+					mushrooms.render(viewProjection * sceneToWorld * glm::translate(glm::mat4(1.0f), offset));
+				}
+			}
+			setUnderwaterPass(mushrooms.programID, false);
 		}
 		refraction.end();
 		glActiveTexture(GL_TEXTURE7);
 		glBindTexture(GL_TEXTURE_2D, refraction.textureID);
+		glActiveTexture(GL_TEXTURE8);
+		glBindTexture(GL_TEXTURE_2D, refraction.depthTextureID);
 		glActiveTexture(GL_TEXTURE0);
 		glm::vec2 viewportSize(framebufferWidth, framebufferHeight);
 		glUseProgram(ground.programID);
