@@ -514,7 +514,10 @@ static const unsigned int kTreeSeed = 815;
 static const int kTreeGrid = 7;                            // kTreeGrid x kTreeGrid cells per tile
 static const float kTreePathClearance = 88.0f;             // no trunk this close to a path's centre line
 static const glm::vec3 kBarkColor(0.25f, 0.22f, 0.34f);    // sRGB
-static const glm::vec2 kBarkUV(-2.0f);                     // untextured, marked as bark
+static const glm::vec2 kLimbUV(-2.0f);                     // untextured, marked for grain in mushroom.frag
+static const int kReedFans = 110;                          // tried per tile; those near paths are skipped
+static const float kReedPathClearance = 50.0f;
+static const glm::vec3 kReedColor(0.14f, 0.62f, 0.53f);    // sRGB
 // Tall lamp mushrooms with glowing cyan caps: two per tile, in diagonally opposite blocks
 static const float kLampOffset = 90.0f;        // distance of the stem from both paths at a junction
 static const float kLampLeanDegrees = 10.0f;   // random lean between -10 and +10 degrees
@@ -843,7 +846,7 @@ struct Mushrooms {
 				float angle = 2.0f * kPi * j / sides;
 				glm::vec3 normal = axis * std::cos(angle) + side * std::sin(angle);
 				float ridge = 0.88f + 0.12f * std::cos(5.0f * angle);
-				vertices.push_back({spine[i] + normal * (radii[i] * ridge), normal, glm::vec4(tint * ridge, 0.0f), kBarkUV});
+				vertices.push_back({spine[i] + normal * (radii[i] * ridge), normal, glm::vec4(tint * ridge, 0.0f), kLimbUV});
 			}
 		}
 		addGridIndices(first, rings, sides + 1, indices);
@@ -853,7 +856,59 @@ struct Mushrooms {
 		return glm::vec3(std::cos(angle), 0.0f, std::sin(angle));
 	}
 
-	// Trees: a trunk that bends out to a fork, then rises and narrows to a point, with branches
+	// One tree standing at `base`: a trunk that bends out to a fork, then rises and narrows to a point,
+	// with roots, branches, crowns and trailing moss
+	static void addTree(const glm::vec3 &base, std::mt19937 &rng, std::uniform_real_distribution<float> &unit,
+		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		float r = 13.0f + 23.0f * unit(rng);
+		glm::vec3 bend = radial(6.28f * unit(rng)) * r;
+		glm::vec3 fork = base + kUp * (145.0f + 145.0f * unit(rng)) + bend;
+		addLimb({base, base + kUp * 40.0f, fork - bend * 0.4f - kUp * 65.0f, fork,
+			fork + kUp * 125.0f - bend, fork + kUp * 390.0f + bend},
+			{2.0f * r, r, 0.82f * r, 0.72f * r, 0.52f * r, 0.24f * r}, kBarkColor, 12, vertices, indices);
+		for (int j = 0; j < 5; ++j) {
+			glm::vec3 dir = radial(1.257f * j + 0.7f * unit(rng));
+			// Root arching from the water into the trunk
+			addLimb({base + dir * 65.0f, base + dir * 32.0f + kUp * 18.0f, base + kUp * 65.0f},
+				{3.0f, 0.44f * r, 0.65f * r}, kBarkColor, 5, vertices, indices);
+			// Branch from higher up the trunk, sagging in the middle and turning up at the end
+			glm::vec3 start = fork + kUp * (29.0f * j);
+			float reach = 95.0f + 84.0f * unit(rng);
+			float rise = 48.0f + 70.0f * unit(rng);
+			glm::vec3 end = start + dir * reach + kUp * rise;
+			glm::vec3 joint = glm::mix(start, end, 0.55f) - kUp * 30.0f;
+			addLimb({start, joint, end, end + dir * 40.0f + kUp * 75.0f},
+				{0.62f * r, 0.39f * r, 5.0f, 0.6f}, kBarkColor, 7, vertices, indices);
+			// Crown on the branch's end (overlapping its neighbours) and strands of moss hanging from the branch
+			glm::vec3 leaf(0.12f, 0.32f + 0.18f * unit(rng), 0.37f);
+			addLimb({end, end + kUp * 23.0f, end + kUp * 60.0f, end + kUp * 85.0f},
+				{1.0f, 76.0f, 62.0f, 1.0f}, leaf, 9, vertices, indices);
+			for (int k = 0; k < 4; ++k) {
+				glm::vec3 p = glm::mix(joint, end, unit(rng));
+				float hang = 40.0f + 85.0f * unit(rng);
+				addLimb({p, p - kUp * 33.0f + dir * 4.0f, p - kUp * hang}, {2.0f, 1.3f, 0.2f}, leaf, 4, vertices, indices);
+			}
+		}
+	}
+
+	// Fans of reed blades breaking up the shoreline, off the paths
+	static void addReeds(float waterHeight, std::mt19937 &rng, std::uniform_real_distribution<float> &unit,
+		std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
+		for (int i = 0; i < kReedFans; ++i) {
+			float x = (unit(rng) - 0.5f) * kTileSize;
+			float z = -unit(rng) * kTileSize;
+			if (distanceToPaths(glm::vec2(x, z)) < kReedPathClearance) continue;
+			glm::vec3 p(x, waterHeight - 1.0f, z);
+			for (int j = 0; j < 9; ++j) {
+				glm::vec3 dir = radial(2.4f * j);
+				float h = 9.0f + 23.0f * unit(rng);
+				addLimb({p, p + dir * 6.0f + kUp * (0.55f * h), p + dir * 17.0f + kUp * h},
+					{1.0f, 2.4f, 0.08f}, kReedColor, 3, vertices, indices);
+			}
+		}
+	}
+
+	// Trees on a jittered grid, clear of the paths and the junction's lamp, then reeds
 	static void buildForest(float waterHeight, std::vector<Vertex> &vertices, std::vector<GLuint> &indices) {
 		std::mt19937 rng(kTreeSeed);
 		std::uniform_real_distribution<float> unit(0.0f, 1.0f);
@@ -862,25 +917,9 @@ struct Mushrooms {
 			float z = -(i / kTreeGrid + unit(rng)) / kTreeGrid * kTileSize;
 			bool nearLamp = std::fabs(x) < 140.0f && std::fabs(z - (kCrossPathZ - kLampOffset)) < 90.0f;
 			if (distanceToPaths(glm::vec2(x, z)) < kTreePathClearance || nearLamp) continue;
-			glm::vec3 base(x, waterHeight - 6.0f, z);
-			float r = 13.0f + 23.0f * unit(rng);
-			glm::vec3 bend = radial(6.28f * unit(rng)) * r;
-			glm::vec3 fork = base + kUp * (145.0f + 145.0f * unit(rng)) + bend;
-			addLimb({base, base + kUp * 40.0f, fork - bend * 0.4f - kUp * 65.0f, fork,
-				fork + kUp * 125.0f - bend, fork + kUp * 390.0f + bend},
-				{2.0f * r, r, 0.82f * r, 0.72f * r, 0.52f * r, 0.24f * r}, kBarkColor, 12, vertices, indices);
-			// Branches spaced up the trunk from the fork, each sagging in the middle and turning up at the end
-			for (int j = 0; j < 5; ++j) {
-				glm::vec3 dir = radial(1.257f * j + 0.7f * unit(rng));
-				glm::vec3 start = fork + kUp * (29.0f * j);
-				float reach = 95.0f + 84.0f * unit(rng);
-				float rise = 48.0f + 70.0f * unit(rng);
-				glm::vec3 end = start + dir * reach + kUp * rise;
-				glm::vec3 joint = glm::mix(start, end, 0.55f) - kUp * 30.0f;
-				addLimb({start, joint, end, end + dir * 40.0f + kUp * 75.0f},
-					{0.62f * r, 0.39f * r, 5.0f, 0.6f}, kBarkColor, 7, vertices, indices);
-			}
+			addTree(glm::vec3(x, waterHeight - 6.0f, z), rng, unit, vertices, indices);
 		}
+		addReeds(waterHeight, rng, unit, vertices, indices);
 	}
 
 	// Clusters of mushrooms spread evenly over the tile, off the paths
