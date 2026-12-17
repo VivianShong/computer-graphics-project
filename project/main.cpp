@@ -20,6 +20,7 @@
 #include "refraction_target.h"
 #include "reed_sway.h"
 #include "ssao_post.h"
+#include "swarm.h"
 
 #include <algorithm>
 #include <cassert>
@@ -48,6 +49,8 @@ static const char *groundVertPath = "../project/shader/ground.vert";
 static const char *groundFragPath = "../project/shader/ground.frag";
 static const char *ssaoFragPath = "../project/shader/ssao.frag";
 static const char *highlightsFragPath = "../project/shader/highlights.frag";
+static const char *firefliesVertPath = "../project/shader/fireflies.vert";
+static const char *firefliesFragPath = "../project/shader/fireflies.frag";
 static const char *mushroomVertPath = "../project/shader/mushroom.vert";
 static const char *mushroomFragPath = "../project/shader/mushroom.frag";
 static const char *mushroomTexturePath = "../mycena_chlorophos/textures/mushrooms_baseColor.png";
@@ -2450,6 +2453,22 @@ int main(void)
 	display.initialize(displayVertPath, displayFragPath);
 	SsaoPost ssao;
 	if (!ssao.initialize(displayVertPath, ssaoFragPath, highlightsFragPath)) return -1;
+	// Fireflies: one point each, instanced from a buffer of their positions updated every frame
+	GLuint firefliesProgramID = LoadShadersFromFile(firefliesVertPath, firefliesFragPath);
+	if (firefliesProgramID == 0) {
+		std::cerr << "Failed to load firefly shaders." << std::endl;
+		return -1;
+	}
+	Swarm swarm(kTileSize);
+	GLuint fireflyArrayID = 0, fireflyBufferID = 0;
+	glGenVertexArrays(1, &fireflyArrayID);
+	glGenBuffers(1, &fireflyBufferID);
+	glBindVertexArray(fireflyArrayID);
+	glBindBuffer(GL_ARRAY_BUFFER, fireflyBufferID);
+	glEnableVertexAttribArray(0);
+	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Swarm::Fly), (void *)offsetof(Swarm::Fly, position));
+	glVertexAttribDivisor(0, 1);
+	glBindVertexArray(0);
 	for (GLuint program : {ground.programID, display.programID}) setWaterConstants(program);
 	// Traced reflections for OpenGL's water (texture unit 4)
 	GLuint reflectionTextureID = 0;
@@ -2741,6 +2760,28 @@ int main(void)
 			display.draw(tracer.image(), tracer.depth(), kTraceWidth, kTraceHeight, kZNear, kZFar);
 		}
 		bot.render(viewProjection, capLight, kLightIntensity);
+
+		// Fireflies, added onto the frame without hiding what is behind them
+		swarm.update(deltaTime);
+		glBindVertexArray(fireflyArrayID);
+		glBindBuffer(GL_ARRAY_BUFFER, fireflyBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(Swarm::Fly) * swarm.flies.size(), swarm.flies.data(), GL_STREAM_DRAW);
+		glUseProgram(firefliesProgramID);
+		glUniformMatrix4fv(glGetUniformLocation(firefliesProgramID, "sceneViewProjection"), 1, GL_FALSE, &sceneViewProjection[0][0]);
+		glUniform3fv(glGetUniformLocation(firefliesProgramID, "eye"), 1, &sceneCamera[0]);
+		glUniform1f(glGetUniformLocation(firefliesProgramID, "tileSize"), kTileSize);
+		glUniform1f(glGetUniformLocation(firefliesProgramID, "time"), float(now));
+		glUniform1f(glGetUniformLocation(firefliesProgramID, "height"), float(framebufferHeight));
+		glEnable(GL_PROGRAM_POINT_SIZE);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE);
+		glDepthMask(GL_FALSE);
+		glDrawArraysInstanced(GL_POINTS, 0, 1, Swarm::kFlies);
+		glDepthMask(GL_TRUE);
+		glDisable(GL_BLEND);
+		glDisable(GL_PROGRAM_POINT_SIZE);
+		glBindVertexArray(0);
+
 		ssao.finish(framebufferWidth, framebufferHeight, kZNear, kZFar, std::tan(glm::radians(kFoV) * 0.5f), pitch);
 
 		glfwSwapBuffers(window);
@@ -2762,6 +2803,9 @@ int main(void)
 	ground.cleanup();
 	refraction.cleanup();
 	ssao.cleanup();
+	glDeleteProgram(firefliesProgramID);
+	glDeleteVertexArrays(1, &fireflyArrayID);
+	glDeleteBuffers(1, &fireflyBufferID);
 	capShadow.cleanup();
 	glDeleteTextures(1, &reflectionTextureID);
 	lampShadows.cleanup();
