@@ -557,14 +557,16 @@ static const size_t kMaxDisplayLamps = 8;      // must match kMaxLamps in displa
 static const float kTileOverhang = 60.0f;      // mushrooms can stick out this far past their tile
 // OpenGL: shadow maps for the ring lights of the lamps nearest the character, looking down from them
 static const int kShadowedLamps = 4;
+static const float kLampShadowFade = 150.0f;   // the last shadowed lamp's shadows fade out as the next lamp gets this close to it
 static const int kLampShadowLayers = kShadowedLamps * kLampLightCount;   // must match kMaxLampShadows in mushroom.frag and ground.frag
 static const int kLampShadowMapSize = 4096;
 static const float kLampShadowFoV = 150.0f;
 static const float kLampShadowNear = 5.0f;
 // Gills: raised white ridges under each cap, running out from the stem
-static const int kGillCount = 30;              // gills at the rim; every other one is shorter
+static const int kGillCount = 20;              // gills at the rim; every other one is shorter
 static const float kGillWidth = 1.0f;          // fraction of the spacing a gill covers
 static const float kGillDepth = 0.05f;         // ridge height, as a fraction of the cap height
+static const float kGillDetailRange = 650.0f;  // tiles further from the camera are drawn without gill ridges
 static const float kShortGillStart = 0.45f;    // how far out (0 = stem, 1 = rim) the short gills begin
 static const glm::vec3 kGillColor(1.0f, 1.0f, 1.0f);
 // Underside of the cap: the cap colour pulled towards purple and darkened a little
@@ -606,6 +608,7 @@ struct Mushrooms {
 	GLuint programID = 0;
 	GLint mvpMatrixID = -1;
 	GLsizei indexCount = 0;
+	GLsizei coarseCount = 0;   // indices without the gill ridges (they come last)
 	GLuint textureID = 0;
 	GLint textureSamplerID = -1;
 	// Kept on the CPU for the path tracer
@@ -613,7 +616,7 @@ struct Mushrooms {
 	std::vector<GLuint> meshIndices;
 	std::vector<glm::vec3> lampLights;
 
-	static const int kSides = 32;
+	static const int kSides = 24;
 
 	// Sweeps a 2D profile (radius, height) around the y axis; points are pushed
 	// sideways by bend * (y / bendHeight)^2 so the stem curves
@@ -1069,6 +1072,20 @@ struct Mushrooms {
 		indexCount = static_cast<GLsizei>(indices.size());
 		meshVertices = vertices;
 		meshIndices = indices;
+		// The gill ridges go last, so far tiles and shadow passes can leave them out (the underside stays).
+		// Not the lamps' (alpha 2.5): their glowing gills are seen from far away
+		std::vector<GLuint> ridges;
+		size_t write = 0;
+		for (size_t i = 0; i < indices.size(); i += 3) {
+			const Vertex &v = vertices[indices[i]];
+			if (v.uv.x < 0.0f && v.color.a > 0.2f && v.color.a < 1.0f) {
+				ridges.insert(ridges.end(), indices.begin() + i, indices.begin() + i + 3);
+			} else {
+				for (int k = 0; k < 3; ++k) indices[write++] = indices[i + k];
+			}
+		}
+		coarseCount = static_cast<GLsizei>(write);
+		std::copy(ridges.begin(), ridges.end(), indices.begin() + write);
 
 		glGenVertexArrays(1, &vertexArrayID);
 		glBindVertexArray(vertexArrayID);
@@ -1100,8 +1117,8 @@ struct Mushrooms {
 		textureID = LoadTextureTileBox(mushroomTexturePath);
 	}
 
-	// The lights are set beforehand (setFrameLights, setTileLamps)
-	void render(const glm::mat4 &viewProjection) {
+	// The lights are set beforehand (setFrameLights, setTileLamps). detailed: with the gill ridges
+	void render(const glm::mat4 &viewProjection, bool detailed) {
 		if (programID == 0) {
 			return;
 		}
@@ -1111,7 +1128,7 @@ struct Mushrooms {
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
 		glBindVertexArray(vertexArrayID);
-		glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
+		glDrawElements(GL_TRIANGLES, detailed ? indexCount : coarseCount, GL_UNSIGNED_INT, nullptr);
 		glBindVertexArray(0);
 	}
 
@@ -2221,13 +2238,14 @@ static void setDepthPass(GLuint program, bool depthPass) {
 	glUniform1i(glGetUniformLocation(program, "shadowMap"), depthPass ? 0 : 1);
 }
 
-// The ring lights (scene space, any tile copy) of the kShadowedLamps lamps nearest `point`
-static std::vector<glm::vec3> nearestLampLights(const std::vector<glm::vec3> &lampLights, const glm::vec3 &point) {
-	struct LampCopy {
-		float distance;
-		size_t first;   // its first ring light in lampLights
-		glm::vec3 shift;
-	};
+struct LampCopy {
+	float distance;
+	size_t first;   // its first ring light in lampLights
+	glm::vec3 shift;
+};
+
+// Every lamp's copies in the drawn tiles, nearest `point` first
+static std::vector<LampCopy> sortedLampCopies(const std::vector<glm::vec3> &lampLights, const glm::vec3 &point) {
 	std::vector<LampCopy> copies;
 	for (size_t first = 0; first + kLampLightCount <= lampLights.size(); first += kLampLightCount) {
 		glm::vec3 centre(0.0f);
@@ -2241,11 +2259,31 @@ static std::vector<glm::vec3> nearestLampLights(const std::vector<glm::vec3> &la
 		}
 	}
 	std::sort(copies.begin(), copies.end(), [](const LampCopy &a, const LampCopy &b) { return a.distance < b.distance; });
+	return copies;
+}
+
+// The ring lights (scene space, any tile copy) of the kShadowedLamps lamps nearest `point`
+static std::vector<glm::vec3> nearestLampLights(const std::vector<glm::vec3> &lampLights, const glm::vec3 &point) {
+	const std::vector<LampCopy> copies = sortedLampCopies(lampLights, point);
 	std::vector<glm::vec3> lights;
 	for (size_t c = 0; c < copies.size() && c < static_cast<size_t>(kShadowedLamps); ++c) {
 		for (int k = 0; k < kLampLightCount; ++k) lights.push_back(lampLights[copies[c].first + k] + copies[c].shift);
 	}
 	return lights;
+}
+
+// How strong each of nearestLampLights' shadows is: full, except the furthest lamp's, which fades
+// out as the next lamp nears it, so they swap without the area around them suddenly lighting up
+static std::vector<float> lampShadowStrengths(const std::vector<glm::vec3> &lampLights, const glm::vec3 &point) {
+	const std::vector<LampCopy> copies = sortedLampCopies(lampLights, point);
+	const size_t shadowed = std::min(copies.size(), static_cast<size_t>(kShadowedLamps));
+	std::vector<float> strengths(shadowed * kLampLightCount, 1.0f);
+	if (shadowed > 0 && copies.size() > shadowed) {
+		float gap = copies[shadowed].distance - copies[shadowed - 1].distance;
+		float fade = glm::smoothstep(0.0f, 1.0f, gap / kLampShadowFade);
+		for (int k = 0; k < kLampLightCount; ++k) strengths[(shadowed - 1) * kLampLightCount + k] = fade;
+	}
+	return strengths;
 }
 
 // Index of the shadow map of the light at `position`, or -1 if it has none
@@ -2539,7 +2577,7 @@ int main(void)
 						// The tile copy's offset, so plants sway here exactly as in the main pass
 						glUseProgram(mushrooms.programID);
 						glUniform3fv(glGetUniformLocation(mushrooms.programID, "tileOffset"), 1, &offset[0]);
-						mushrooms.render(lightMatrix * glm::translate(glm::mat4(1.0f), offset));
+						mushrooms.render(lightMatrix * glm::translate(glm::mat4(1.0f), offset), false);
 					}
 				}
 			}
@@ -2559,6 +2597,7 @@ int main(void)
 		std::vector<glm::vec3> shadowedLights;
 		if (!usePathTracing) {
 			shadowedLights = nearestLampLights(lamps, playerPosition);
+			const std::vector<float> shadowStrengths = lampShadowStrengths(lamps, playerPosition);
 			std::vector<glm::mat4> lampLightMatrices;
 			for (size_t layer = 0; layer < shadowedLights.size(); ++layer) {
 				const glm::vec3 &light = shadowedLights[layer];
@@ -2573,6 +2612,8 @@ int main(void)
 				glUseProgram(program);
 				glUniformMatrix4fv(glGetUniformLocation(program, "lampLightMatrices"),
 					static_cast<GLsizei>(lampLightMatrices.size()), GL_FALSE, &lampLightMatrices[0][0][0]);
+				glUniform1fv(glGetUniformLocation(program, "lampShadowStrength"),
+					static_cast<GLsizei>(shadowStrengths.size()), shadowStrengths.data());
 			}
 		}
 		for (GLuint program : {mushrooms.programID, bot.programID}) setDepthPass(program, false);
@@ -2630,7 +2671,7 @@ int main(void)
 				for (int k = -kTracedTileCopies; k <= kTracedTileCopies; ++k) {
 					glm::vec3 offset(i * kTileSize, 0.0f, k * kTileSize);
 					setTileLamps(mushrooms.programID, offset, offset, lamps, shadowedLights);
-					mushrooms.render(viewProjection * sceneToWorld * glm::translate(glm::mat4(1.0f), offset));
+					mushrooms.render(viewProjection * sceneToWorld * glm::translate(glm::mat4(1.0f), offset), false);
 				}
 			}
 			setUnderwaterPass(mushrooms.programID, false);
@@ -2665,7 +2706,7 @@ int main(void)
 				setTileLamps(ground.programID, offset, offset + groundCentre, lamps, shadowedLights);
 				ground.render(viewProjection * tileToWorld * glm::translate(glm::mat4(1.0f), groundCentre));
 				setTileLamps(mushrooms.programID, offset, offset, lamps, shadowedLights);
-				mushrooms.render(viewProjection * tileToWorld);
+				mushrooms.render(viewProjection * tileToWorld, tileReaches(offset, sceneCamera, kGillDetailRange));
 			}
 		}
 		if (usePathTracing) {

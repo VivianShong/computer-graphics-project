@@ -38,6 +38,7 @@ const int kMaxLampShadows = 8;
 uniform sampler2DArray lampShadowMaps;
 uniform mat4 lampLightMatrices[kMaxLampShadows];
 uniform int lampShadowLayers[kMaxLamps];
+uniform float lampShadowStrength[kMaxLampShadows];   // the furthest shadowed lamp's fades out before another takes its map
 uniform float lampShadowNear;
 uniform float lampShadowFar;
 const float lampShadowBias = 1.0;
@@ -110,7 +111,7 @@ float lampShadow(vec3 p, int layer)
 				lit += (lightDistance >= lampDistance(existingDepth) + lampShadowBias) ? 0.0 : 1.0;
 			}
 		}
-		return lit / pcfSamples;
+		return mix(1.0, lit / pcfSamples, lampShadowStrength[layer]);
 	}
 	return 1.0;
 }

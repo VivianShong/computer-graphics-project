@@ -67,7 +67,8 @@ void main() {
         float along = (vertexPosition.y - vertexSway.y) / span;   // < 0: hanging below its pivot (moss)
         float reach = clamp(abs(along), 0.0, 1.0);
         bool hanging = along < 0.0;
-        vec2 wind = windPush(vertexSway.xyz + tileOffset, span, hanging ? mossWind : lampWind);
+        // Tile space, so a plant keeps its phase when the scene wraps and another tile copy draws it
+        vec2 wind = windPush(vertexSway.xyz, span, hanging ? mossWind : lampWind);
         position.xz += wind * (hanging ? reach : reach * reach);   // pendulum vs bending stem
     }
     // Lit in scene space: the tile's own space moved to where this copy is
