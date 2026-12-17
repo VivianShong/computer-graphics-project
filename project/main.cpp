@@ -18,6 +18,7 @@
 #include "path_tracer.h"
 #include "trace_display.h"
 #include "refraction_target.h"
+#include "reed_sway.h"
 
 #include <algorithm>
 #include <cassert>
@@ -523,6 +524,10 @@ static const int kTreeGrid = 7;                            // kTreeGrid x kTreeG
 static const float kTreePathClearance = 88.0f;             // no trunk this close to a path's centre line
 static const glm::vec3 kBarkColor(0.25f, 0.22f, 0.34f);    // sRGB
 static const glm::vec2 kLimbUV(-2.0f);                     // untextured, marked for grain in mushroom.frag
+static const float kReedHeight = 32.0f;                    // the tallest blades
+// Small plants sway when the character walks through them and don't block it: the reeds, and
+// mushrooms shorter than this (from their foot to the top of the cap)
+static const float kSwayMaxHeight = 30.0f;
 static const int kReedFans = 110;                          // tried per tile; those near paths are skipped
 static const float kReedPathClearance = 50.0f;
 static const glm::vec3 kReedColor(0.14f, 0.62f, 0.53f);    // sRGB
@@ -576,6 +581,7 @@ struct Mushrooms {
 		glm::vec3 normal;
 		glm::vec4 color;
 		glm::vec2 uv;      // texture coordinate; negative = untextured (gills use their colour)
+		glm::vec4 sway;    // plants that sway (mushroom.vert): pivot at their foot (xyz) and height (w); w = 0: fixed
 	};
 	struct Shape {
 		float stemHeight, stemRadius, capRadius, capHeight, bend, glow;
@@ -860,6 +866,11 @@ struct Mushrooms {
 		addGridIndices(first, rings, sides + 1, indices);
 	}
 
+	// Marks the vertices from `first` on as one plant that sways about `sway` (see Vertex::sway)
+	static void setSway(std::vector<Vertex> &vertices, size_t first, const glm::vec4 &sway) {
+		for (size_t v = first; v < vertices.size(); ++v) vertices[v].sway = sway;
+	}
+
 	static glm::vec3 radial(float angle) {
 		return glm::vec3(std::cos(angle), 0.0f, std::sin(angle));
 	}
@@ -907,12 +918,14 @@ struct Mushrooms {
 			float z = -unit(rng) * kTileSize;
 			if (distanceToPaths(glm::vec2(x, z)) < kReedPathClearance) continue;
 			glm::vec3 p(x, waterHeight - 1.0f, z);
+			size_t first = vertices.size();
 			for (int j = 0; j < 9; ++j) {
 				glm::vec3 dir = radial(2.4f * j);
 				float h = 9.0f + 23.0f * unit(rng);
 				addLimb({p, p + dir * 6.0f + kUp * (0.55f * h), p + dir * 17.0f + kUp * h},
 					{1.0f, 2.4f, 0.08f}, kReedColor, 3, vertices, indices);
 			}
+			setSway(vertices, first, glm::vec4(p, kReedHeight));
 		}
 	}
 
@@ -949,7 +962,11 @@ struct Mushrooms {
 				glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(p.x, groundHeight, p.y));
 				transform = glm::rotate(transform, tilt, glm::vec3(cos(angle), 0.0f, sin(angle)));
 				transform = glm::rotate(transform, angle, glm::vec3(0.0f, 1.0f, 0.0f));
-				addMushroom(randomShape(rng, size), transform, vertices, indices);
+				Shape shape = randomShape(rng, size);
+				size_t first = vertices.size();
+				addMushroom(shape, transform, vertices, indices);
+				float height = shape.stemHeight + shape.capHeight;
+				if (height < kSwayMaxHeight) setSway(vertices, first, glm::vec4(p.x, groundHeight, p.y, height));
 			}
 		}
 	}
@@ -978,6 +995,8 @@ struct Mushrooms {
 		glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, color));
 		glEnableVertexAttribArray(3);
 		glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, uv));
+		glEnableVertexAttribArray(4);
+		glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void *)offsetof(Vertex, sway));
 		glGenBuffers(1, &indexBufferID);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 		glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
@@ -1831,6 +1850,7 @@ static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::v
 	const std::vector<GLuint> &index = mushrooms.meshIndices;
 	for (size_t i = 0; i + 2 < index.size(); i += 3) {
 		const Mushrooms::Vertex &a = v[index[i]], &b = v[index[i + 1]], &c = v[index[i + 2]];
+		if (a.sway.w > 0.0f) continue;   // small plants: they sway (mushroom.vert) and don't block the character
 		glm::vec4 color = (a.color + b.color + c.color) / 3.0f;   // rgb + glow amount
 		RtTriangle t = plainTriangle(a.position, b.position, c.position, a.normal, srgbToLinear(glm::vec3(color)));
 		t.n1 = b.normal;
@@ -2290,6 +2310,7 @@ int main(void)
 	// path, along -z), and the values the traced samples were made with
 	glm::vec3 playerPosition(0.0f), tracedPosition(0.0f);
 	float soleLift = standingHeight(playerPosition);   // how far the soles are above the seabed
+	ReedSway reedSway(glm::vec2(playerPosition.x, playerPosition.z), kTileSize, float(glfwGetTime()));
 	float heading = 0.0f, tracedHeading = 0.0f;
 	bool characterMoved = true;   // the path tracer's copy of the character is out of date
 
@@ -2343,6 +2364,11 @@ int main(void)
 		float liftStep = kStepSpeed * deltaTime;
 		bool stepping = liftLeft != 0.0f;
 		soleLift = std::fabs(liftLeft) <= liftStep ? soleLift + liftLeft : soleLift + glm::sign(liftLeft) * liftStep;
+		// Reeds and small mushrooms the character walks through lean away, and sway back once it has passed
+		reedSway.update(glm::vec2(playerPosition.x, playerPosition.z), float(now));
+		std::vector<glm::vec3> reedTrail = reedSway.uniforms(float(now));
+		glUseProgram(mushrooms.programID);
+		glUniform3fv(glGetUniformLocation(mushrooms.programID, "reedTrail"), ReedSway::kSamples, &reedTrail[0][0]);
 		glm::mat4 worldToScene = glm::translate(glm::mat4(1.0f), playerPosition) * worldToSceneRotation;
 		glm::mat4 sceneToWorld = glm::inverse(worldToScene);
 		if (isRunning || standingWeight != previousWeight || stepping) {
