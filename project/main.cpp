@@ -29,6 +29,7 @@
 #include <cstring>
 #include <iostream>
 #include <cstddef>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <random>
@@ -40,6 +41,7 @@
 static const int kWindowWidth = 1024;
 static const int kWindowHeight = 768;
 static const char *kWindowTitle = "Magic Forest";
+static const char *kFpsLogPath = "fps_log.csv";
 
 // Asset paths, relative to the build directory
 static const char *botModelPath = "../project/model/bot/bot.gltf";
@@ -2597,6 +2599,15 @@ int main(void)
 	int fpsFrames = 0;
 	int shownFps = 0;
 	std::string shownMode;
+	// The same, once a second, in a CSV file in the build folder (rewritten each run), for testing
+	std::ofstream fpsLog(kFpsLogPath);
+	if (fpsLog) {
+		fpsLog << "seconds,fps,min_frame_ms,max_frame_ms,shadows,reflections,movement\n";
+	} else {
+		std::cerr << "Can't write " << kFpsLogPath << ", FPS not logged" << std::endl;
+	}
+	const double startTime = lastTime;
+	float minFrameSeconds = FLT_MAX, maxFrameSeconds = 0.0f;
 
 	while (!glfwWindowShouldClose(window))
 	{
@@ -2909,11 +2920,22 @@ int main(void)
 
 		// Title: the mode (at once when H changes it) and the frame rate, once a second
 		++fpsFrames;
+		minFrameSeconds = std::min(minFrameSeconds, deltaTime);
+		maxFrameSeconds = std::max(maxFrameSeconds, deltaTime);
 		bool newSecond = now - fpsTimer >= 1.0;
 		if (newSecond) {
-			shownFps = int(float(fpsFrames / (now - fpsTimer)) + 0.5f);
+			double fps = fpsFrames / (now - fpsTimer);
+			shownFps = int(fps + 0.5);
+			if (fpsLog) {
+				const char *movement = !isRunning ? "standing" : runSpeed == sprintRunSpeed ? "sprinting" : "running";
+				fpsLog << (now - startTime) << ',' << fps << ',' << minFrameSeconds * 1000.0f << ','
+					<< maxFrameSeconds * 1000.0f << ',' << (softShadows ? "soft" : "hard") << ','
+					<< (useTracedReflections ? "traced" : "off") << ',' << movement << std::endl;
+			}
 			fpsTimer = now;
 			fpsFrames = 0;
+			minFrameSeconds = FLT_MAX;
+			maxFrameSeconds = 0.0f;
 		}
 		std::string mode = usePathTracing ? "ray traced + path traced" : useTracedReflections ? "ray traced" : "OpenGL";
 		mode += softShadows ? " | Ray-traced soft shadows on planks (H)" : " | Hard shadows (H)";
