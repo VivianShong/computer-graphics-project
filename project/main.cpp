@@ -54,6 +54,7 @@ static const char *firefliesFragPath = "../project/shader/fireflies.frag";
 static const char *mushroomVertPath = "../project/shader/mushroom.vert";
 static const char *mushroomFragPath = "../project/shader/mushroom.frag";
 static const char *mushroomTexturePath = "../mycena_chlorophos/textures/mushrooms_baseColor.png";
+static const char *plankTexturePath = "../raw_wooden_floor_01_4k.blend/textures/raw_wooden_floor_01_diff_4k.jpg";
 static const char *skyTexturePath = "../sky_89_2k.png";
 static const char *displayVertPath = "../project/shader/display.vert";
 static const char *displayFragPath = "../project/shader/display.frag";
@@ -520,12 +521,19 @@ static const float kCollisionHeights[] = {0.4f, 0.7f, 0.95f};
 static const float kStepSpeed = 60.0f;
 // Boardwalk: flat wooden planks across the path, with small gaps. The spacing is adjusted
 // slightly so a whole number of planks fits each tile, keeping it even where the tiles join.
-static const float kPlankLength = 16.0f;        // along the path
+static const float kPlankLength = 30.0f;        // along the path
 static const float kPlankGap = 3.0f;
 static const float kPlankHalfWidth = 38.0f;     // across the path (kPathHalfWidth is 45)
 static const float kPlankThickness = 5.0f;
 static const glm::vec3 kPlankColor(0.45f, 0.30f, 0.18f);   // sRGB wood
 static const float kPlankShadeVariation = 0.15f;           // each plank a little lighter or darker
+// Plank texture: kPlankBoards boards stacked down the image, each plank shows part of a random one.
+// Plank uvs are shifted by kPlankUVShift in u, telling mushroom.frag (and the path tracer) to use it.
+static const int kPlankBoards = 12;
+static const float kPlankBoardFill = 0.9f;    // of a board's height across the plank, keeping off its seams
+static const float kPlankUVShift = 2.0f;
+static const int kPlankTextureIndex = 2;      // in the path tracer's textures
+static const GLenum kPlankTextureUnit = GL_TEXTURE11;
 // Trees standing in the water, one per cell of a jittered grid over the tile, off the paths
 static const unsigned int kTreeSeed = 815;
 static const int kTreeGrid = 7;                            // kTreeGrid x kTreeGrid cells per tile
@@ -615,6 +623,7 @@ struct Mushrooms {
 	GLsizei indexCount = 0;
 	GLsizei coarseCount = 0;   // indices without the gill ridges (they come last)
 	GLuint textureID = 0;
+	GLuint plankTextureID = 0;
 	GLint textureSamplerID = -1;
 	// Kept on the CPU for the path tracer
 	std::vector<Vertex> meshVertices;
@@ -834,7 +843,9 @@ struct Mushrooms {
 		glm::vec3 half(kPlankHalfWidth, 0.5f * kPlankThickness, 0.5f * (pitch - kPlankGap));
 		for (float x : {0.0f, -kBlockSize}) {
 			for (float z = -0.5f * pitch; z > -kTileSize; z -= pitch) {
+				size_t first = vertices.size();
 				addBox(glm::vec3(x, y, z), half, plankColor(shade(rng)), vertices, indices);
+				setPlankUVs(glm::vec3(x, y, z), half, rng, vertices, first);
 			}
 		}
 		// Paths along x, with the planks turned 90 degrees; none where they cross the paths along z
@@ -842,8 +853,27 @@ struct Mushrooms {
 		for (float z : {kCrossPathZ, kCrossPathZ - kBlockSize}) {
 			for (float x = -0.5f * kTileSize + 0.5f * pitch; x < 0.5f * kTileSize; x += pitch) {
 				if (distanceToPath(x, 0.0f) - 0.5f * pitch < kPlankHalfWidth) continue;
+				size_t first = vertices.size();
 				addBox(glm::vec3(x, y, z), crossHalf, plankColor(shade(rng)), vertices, indices);
+				setPlankUVs(glm::vec3(x, y, z), crossHalf, rng, vertices, first);
 			}
+		}
+	}
+
+	// A plank's texture coordinates (vertices from `first` on): one board of the texture, at a
+	// random place along it, u along the plank's length and v across it (and up its sides)
+	static void setPlankUVs(const glm::vec3 &centre, const glm::vec3 &half, std::mt19937 &rng,
+		std::vector<Vertex> &vertices, size_t first) {
+		bool alongX = half.x > half.z;
+		float halfLength = alongX ? half.x : half.z, halfWidth = alongX ? half.z : half.x;
+		float scale = kPlankBoardFill / kPlankBoards / (2.0f * halfWidth);   // uv per scene unit
+		int board = std::uniform_int_distribution<int>(0, kPlankBoards - 1)(rng);
+		float start = std::uniform_real_distribution<float>(0.0f, 1.0f - 2.0f * halfLength * scale)(rng);
+		for (size_t i = first; i < vertices.size(); ++i) {
+			glm::vec3 p = vertices[i].position - centre;
+			float along = alongX ? p.x : p.z, across = alongX ? p.z : p.x;
+			vertices[i].uv = glm::vec2(kPlankUVShift + start + (along + halfLength) * scale,
+				(board + 0.5f) / kPlankBoards + (across + p.y) * scale);
 		}
 	}
 
@@ -976,7 +1006,7 @@ struct Mushrooms {
 	static void keepMossAboveCaps(std::vector<Vertex> &vertices) {
 		std::vector<glm::vec3> caps;
 		for (const Vertex &v : vertices) {
-			if (v.uv.x >= 0.0f) caps.push_back(v.position);
+			if (v.uv.x >= 0.0f && v.uv.x < kPlankUVShift) caps.push_back(v.position);
 		}
 		size_t first = 0;
 		while (first < vertices.size()) {
@@ -1120,6 +1150,10 @@ struct Mushrooms {
 		mvpMatrixID = glGetUniformLocation(programID, "MVP");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 		textureID = LoadTextureTileBox(mushroomTexturePath);
+		plankTextureID = LoadTextureTileBox(plankTexturePath);
+		glUseProgram(programID);
+		glUniform1i(glGetUniformLocation(programID, "plankSampler"), kPlankTextureUnit - GL_TEXTURE0);
+		glUniform1f(glGetUniformLocation(programID, "plankUVShift"), kPlankUVShift);
 	}
 
 	// The lights are set beforehand (setFrameLights, setTileLamps). detailed: with the gill ridges
@@ -1132,6 +1166,9 @@ struct Mushrooms {
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glUniform1i(textureSamplerID, 0);
+		glActiveTexture(kPlankTextureUnit);
+		glBindTexture(GL_TEXTURE_2D, plankTextureID);
+		glActiveTexture(GL_TEXTURE0);
 		glBindVertexArray(vertexArrayID);
 		glDrawElements(GL_TRIANGLES, detailed ? indexCount : coarseCount, GL_UNSIGNED_INT, nullptr);
 		glBindVertexArray(0);
@@ -1142,6 +1179,7 @@ struct Mushrooms {
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteTextures(1, &textureID);
+		glDeleteTextures(1, &plankTextureID);
 		glDeleteTextures(1, &spillTextureID);
 		glDeleteProgram(programID);
 	}
@@ -1970,8 +2008,10 @@ static void addMushroomTriangles(const Mushrooms &mushrooms, int texture, std::v
 		RtTriangle t = plainTriangle(a.position, b.position, c.position, a.normal, srgbToLinear(glm::vec3(color)));
 		t.n1 = b.normal;
 		t.n2 = c.normal;
-		t.t0 = a.uv; t.t1 = b.uv; t.t2 = c.uv;
-		t.texture = a.uv.x >= 0.0f ? texture : -1;
+		bool plank = a.uv.x >= kPlankUVShift;
+		glm::vec2 shift = plank ? glm::vec2(kPlankUVShift, 0.0f) : glm::vec2(0.0f);
+		t.t0 = a.uv - shift; t.t1 = b.uv - shift; t.t2 = c.uv - shift;
+		t.texture = plank ? kPlankTextureIndex : a.uv.x >= 0.0f ? texture : -1;
 		t.glow = color.a;
 		triangles.push_back(t);
 	}
@@ -2454,9 +2494,10 @@ int main(void)
 	// the sky behind them and the character on top
 	PathTracer tracer;
 	// Texture 0 = mushrooms, 1 = the character (its alpha decides where it casts shadows)
-	std::vector<CpuImage> textures(2);
+	std::vector<CpuImage> textures(3);
 	textures[0].load(mushroomTexturePath);
 	textures[1] = imageFromGltf(bot.model.images[0]);
+	textures[kPlankTextureIndex].load(plankTexturePath);
 	tracer.setTextures(textures);
 	tracer.setSpill(mushrooms.spill, kGroundHeight);
 	// The sky, for reflections in the water (same shift and brightness as box.vert / box.frag)

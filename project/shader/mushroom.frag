@@ -8,6 +8,8 @@ in vec2 uv;           // negative = untextured (gills)
 out vec4 finalColor;   // alpha 1 where drawn (the refraction pass reads it)
 
 uniform sampler2D textureSampler;
+uniform sampler2D plankSampler;   // the boardwalk's wood, for uvs shifted by plankUVShift in u
+uniform float plankUVShift;
 uniform bool depthPass;   // drawing into the shadow map
 // Refraction pass: only the parts under the water (stems, trunks, reeds down to the seabed), for
 // the water shader to show bent
@@ -88,11 +90,13 @@ void main()
 		finalColor = vec4(0.0);
 		return;
 	}
-	vec3 surfaceColor = uv.x < 0.0 ? color.rgb : texture(textureSampler, uv).rgb;
+	bool plank = uv.x >= plankUVShift;
+	vec3 surfaceColor = plank ? texture(plankSampler, uv - vec2(plankUVShift, 0.0)).rgb
+		: uv.x < 0.0 ? color.rgb : texture(textureSampler, uv).rgb;
 	// Colours are given in sRGB; lighting is done in linear space
 	vec3 baseColor = pow(surfaceColor, vec3(2.2));
 	// Textured caps: their own cap colour, with the texture's brightness as detail
-	if (uv.x >= 0.0) {
+	if (uv.x >= 0.0 && !plank) {
 		float detail = dot(baseColor, vec3(0.25, 0.55, 0.20));
 		baseColor = pow(color.rgb, vec3(2.2)) * (0.32 + 1.8 * detail);
 	}
