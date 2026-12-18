@@ -52,13 +52,29 @@ vec3 shadowPoint(vec3 p, vec3 N, vec3 light)
 	return p + N * shadowNormalOffset * (1.0 - facing);
 }
 
+uniform sampler2D plankLighting;
+uniform vec2 plankCentre;
+uniform float plankTop;
+
 vec3 directLight(vec3 p, vec3 N)
 {
+	// Use traced direct lighting on the nearby boardwalk. Fade into the
+	// shadow maps over the outer eight texels to hide the moving boundary.
+	float weight = 0.0;
+	vec3 traced = vec3(0.0);
+	if (softShadows && N.y > 0.999 && abs(p.y - plankTop) < 0.01) {
+		vec2 offset = p.xz - plankCentre;
+		float size = float(textureSize(plankLighting, 0).x);
+		float margin = size * 0.5 - max(abs(offset.x), abs(offset.y));
+		weight = smoothstep(0.5, 8.5, margin);
+		traced = texture(plankLighting, offset / size + 0.5).rgb;
+		if (weight == 1.0) return traced;
+	}
 	vec3 light = pointLight(p, N, lightPosition, lightIntensity, lightRange) * capShadow(shadowPoint(p, N, lightPosition));
 	for (int i = 0; i < lampCount; ++i)
 		light += pointLight(p, N, lampPositions[i], lampIntensity, lampRange) *
 			lampShadow(shadowPoint(p, N, lampPositions[i]), lampShadowLayers[i]);
-	return light;
+	return mix(light, traced, weight);
 }
 
 // Mycena chlorophos glows: caps (alpha = 1) give off a little light of their own

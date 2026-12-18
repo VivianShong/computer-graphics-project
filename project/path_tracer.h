@@ -465,6 +465,24 @@ public:
 		return !occluded(ray, distance);
 	}
 
+	// Linear direct irradiance divided by pi. The raster shader supplies the plank albedo.
+	// Each point on the emitter gets its own finite shadow ray through both BVHs.
+	glm::vec3 plankLighting(const glm::vec3 &position) const {
+		Surface s;
+		s.position = position;
+		s.normal = s.faceNormal = glm::vec3(0, 1, 0);
+		s.albedo = glm::vec3(1);
+		glm::vec3 sum(0);
+		for (const PointLight &light : lights_) {
+			const float radius = &light == &lights_[0] ? 12.0f : 9.0f;
+			glm::vec3 delta = lightPosition(light, position) - position;
+			if (glm::dot(delta, delta) >= (light.range + radius) * (light.range + radius)) continue;
+			for (const glm::vec3 &offset : diskSamples())
+				sum += lightFrom(light, s, radius * offset);
+		}
+		return sum / float(diskSamples().size());
+	}
+
 	// For OpenGL's water: per pixel, what a mirror at height waterHeight reflects (the sky, the
 	// traced mushrooms and the character; black where the camera ray misses the water). Not
 	// accumulated: each call replaces the last, using all CPU cores. With skipTracedPixels, pixels
@@ -481,6 +499,21 @@ public:
 	const std::vector<glm::vec3> &waterReflections() const { return reflections_; }
 
 private:
+	// Equal-area rings with golden-angle spacing keep the samples stable between frames.
+	static const std::vector<glm::vec3> &diskSamples() {
+		static const std::vector<glm::vec3> samples = [] {
+			std::vector<glm::vec3> points;
+			const int count = 16;
+			for (int i = 0; i < count; ++i) {
+				float r = std::sqrt((i + 0.5f) / count);
+				float a = i * 2.39996323f;
+				points.emplace_back(r * std::cos(a), 0.0f, r * std::sin(a));
+			}
+			return points;
+		}();
+		return samples;
+	}
+
 	struct WaterSample {
 		bool hit = false;
 		glm::vec3 reflection = glm::vec3(0.0f);   // what the flat mirror shows

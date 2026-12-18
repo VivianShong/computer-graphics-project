@@ -39,7 +39,7 @@
 
 static const int kWindowWidth = 1024;
 static const int kWindowHeight = 768;
-static const char *kWindowTitle = "Project";
+static const char *kWindowTitle = "Magic Forest";
 
 // Asset paths, relative to the build directory
 static const char *botModelPath = "../project/model/bot/bot.gltf";
@@ -2137,6 +2137,30 @@ static glm::vec3 wrapToTile(glm::vec3 p) {
 	return p;
 }
 
+// A texel per scene unit on the plank tops around the player. Snap the grid to the
+// scene so camera motion and sub-texel movement do not shift the sampling positions.
+static const int kPlankMapSize = 128;
+static const float kPlankTop = kGroundHeight + kPlankThickness;
+static const double kPlankTraceInterval = 1.0 / 15.0;   // while the character moves, re-traced at most this often
+
+static void tracePlanks(const PathTracer &tracer, glm::vec2 centre, std::vector<glm::vec3> &pixels) {
+	const int threads = std::max(1, int(std::thread::hardware_concurrency()));
+	std::vector<std::thread> workers;
+	for (int i = 0; i < threads; ++i) {
+		workers.emplace_back([&, i] {
+			for (int z = i; z < kPlankMapSize; z += threads) {
+				for (int x = 0; x < kPlankMapSize; ++x) {
+					glm::vec2 p = centre + glm::vec2(x, z) + (0.5f - kPlankMapSize * 0.5f);
+					// Include a texel beyond the wood for bilinear filtering at the edges.
+					if (Mushrooms::distanceToPaths(p) > kPlankHalfWidth + 1.0f) continue;
+					pixels[z * kPlankMapSize + x] = tracer.plankLighting(glm::vec3(p.x, kPlankTop, p.y));
+				}
+			}
+		});
+	}
+	for (auto &worker : workers) worker.join();
+}
+
 // Whether the scene point p is on a boardwalk's planks
 static bool onBoardwalk(const glm::vec3 &p) {
 	return Mushrooms::distanceToPaths(glm::vec2(p.x, p.z)) <= kPlankHalfWidth;
@@ -2483,7 +2507,21 @@ int main(void)
 		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Swarm::Bug), (void *)(start + offsetof(Swarm::Bug, velocity)));
 	};
 	for (GLuint program : {ground.programID, display.programID}) setWaterConstants(program);
+	// Keep the plank sampler bound even during the first shadow depth pass.
+	glActiveTexture(GL_TEXTURE10);
+	GLuint plankTexture = 0;
+	glGenTextures(1, &plankTexture);
+	TraceDisplay::setupTexture(plankTexture, GL_LINEAR);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, kPlankMapSize, kPlankMapSize, 0, GL_RGB, GL_FLOAT, nullptr);
+	glUseProgram(mushrooms.programID);
+	glUniform1i(glGetUniformLocation(mushrooms.programID, "plankLighting"), 10);
+	glUniform1f(glGetUniformLocation(mushrooms.programID, "plankTop"), kPlankTop);
+	std::vector<glm::vec3> plankPixels(kPlankMapSize * kPlankMapSize, glm::vec3(0));
+	bool planksDirty = true;
+	double lastPlankTrace = -1.0;
+
 	// Traced reflections for OpenGL's water (texture unit 4)
+	glActiveTexture(GL_TEXTURE0);
 	GLuint reflectionTextureID = 0;
 	glGenTextures(1, &reflectionTextureID);
 	TraceDisplay::setupTexture(reflectionTextureID, GL_LINEAR);
@@ -2516,6 +2554,8 @@ int main(void)
 	// Frame rate shown in the window title, averaged over about a second (as in Lab 4)
 	double fpsTimer = lastTime;
 	int fpsFrames = 0;
+	int shownFps = 0;
+	std::string shownMode;
 
 	while (!glfwWindowShouldClose(window))
 	{
@@ -2601,6 +2641,11 @@ int main(void)
 		// The light moves with the character's head, and the mushrooms move when running: old
 		// samples are out of date
 		glm::vec3 headLight = bot.jointWorldPosition("Head") + kCapLightOffset;
+		// A new pose only changes the character's shadow on the planks
+		if (isRunning || standingWeight != previousWeight || stepping) {
+			characterMoved = true;
+			planksDirty = true;
+		}
 		if (headLight != capLight || playerPosition != tracedPosition || heading != tracedHeading) {
 			capLight = headLight;
 			tracedPosition = playerPosition;
@@ -2608,6 +2653,7 @@ int main(void)
 			tracer.setLight(glm::vec3(worldToScene * glm::vec4(capLight, 1.0f)), kLightIntensity, kLightRange);
 			tracer.reset();
 			characterMoved = true;
+			planksDirty = true;
 			reflectionsOutOfDate = true;
 		}
 		glm::mat4 projectionMatrix = glm::perspective(glm::radians(kFoV), aspect, kZNear, kZFar);
@@ -2683,6 +2729,20 @@ int main(void)
 				characterMoved = false;
 			}
 		};
+		glActiveTexture(GL_TEXTURE10);
+		glBindTexture(GL_TEXTURE_2D, plankTexture);
+		if (!softShadows) planksDirty = true;   // traced again when H turns them back on
+		if (softShadows && planksDirty && now - lastPlankTrace >= kPlankTraceInterval) {
+			lastPlankTrace = now;
+			updateTracedCharacter();
+			glm::vec2 centre = glm::round(glm::vec2(playerPosition.x, playerPosition.z));
+			tracePlanks(tracer, centre, plankPixels);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kPlankMapSize, kPlankMapSize, GL_RGB, GL_FLOAT, plankPixels.data());
+			glUseProgram(mushrooms.programID);
+			glUniform2fv(glGetUniformLocation(mushrooms.programID, "plankCentre"), 1, &centre[0]);
+			planksDirty = false;
+		}
+		glActiveTexture(GL_TEXTURE0);
 		if (usePathTracing) {
 			updateTracedCharacter();
 			tracer.renderFrame(camera);
@@ -2806,15 +2866,20 @@ int main(void)
 
 		glfwSwapBuffers(window);
 
+		// Title: the mode (at once when H changes it) and the frame rate, once a second
 		++fpsFrames;
-		if (now - fpsTimer >= 1.0) {
-			float fps = float(fpsFrames / (now - fpsTimer));
-			std::string mode = usePathTracing ? "ray traced + path traced" : useTracedReflections ? "OpenGL + ray traced" : "OpenGL";
-			mode += softShadows ? " | Soft shadows (H)" : " | Hard shadows (H)";
-			std::string title = std::string(kWindowTitle) + " | " + mode + " | " + std::to_string(int(fps + 0.5f)) + " FPS";
-			glfwSetWindowTitle(window, title.c_str());
+		bool newSecond = now - fpsTimer >= 1.0;
+		if (newSecond) {
+			shownFps = int(float(fpsFrames / (now - fpsTimer)) + 0.5f);
 			fpsTimer = now;
 			fpsFrames = 0;
+		}
+		std::string mode = usePathTracing ? "ray traced + path traced" : useTracedReflections ? "ray traced" : "OpenGL";
+		mode += softShadows ? " | Ray-traced soft shadows on planks (H)" : " | Hard shadows (H)";
+		if (newSecond || mode != shownMode) {
+			shownMode = mode;
+			std::string title = std::string(kWindowTitle) + " | " + mode + " | " + std::to_string(shownFps) + " FPS";
+			glfwSetWindowTitle(window, title.c_str());
 		}
 		glfwPollEvents();
 	}
@@ -2828,6 +2893,7 @@ int main(void)
 	glDeleteVertexArrays(1, &fireflyArrayID);
 	glDeleteBuffers(1, &fireflyBufferID);
 	capShadow.cleanup();
+	glDeleteTextures(1, &plankTexture);
 	glDeleteTextures(1, &reflectionTextureID);
 	lampShadows.cleanup();
 	display.cleanup();
