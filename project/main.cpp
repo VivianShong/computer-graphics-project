@@ -471,6 +471,7 @@ static const float normalRunSpeed = 2.5f;
 static const float sprintRunSpeed = 4.0f;
 static const double doubleTapWindow = 0.3;   // seconds between the two W presses
 static float runSpeed = normalRunSpeed;
+static bool softShadows = true;
 static double lastWPressTime = -1.0;
 
 // Jog start time with an upright body
@@ -2073,6 +2074,9 @@ static CpuImage imageFromGltf(const tinygltf::Image &image) {
 
 static void key_callback(GLFWwindow *window, int key, int scancode, int action, int mode)
 {
+	if (key == GLFW_KEY_H && action == GLFW_PRESS)
+		softShadows = !softShadows;
+
 	if (key == GLFW_KEY_W && action == GLFW_PRESS)
 	{
 		// Second press soon after the first one = double-tap, so sprint
@@ -2228,6 +2232,7 @@ static void setLightConstants(GLuint program) {
 // This frame's cap light and its shadow map's light matrix (scene space)
 static void setFrameLights(GLuint program, const glm::vec3 &capLight, const glm::mat4 &lightMatrix) {
 	glUseProgram(program);
+	glUniform1i(glGetUniformLocation(program, "softShadows"), softShadows);
 	glUniform3fv(glGetUniformLocation(program, "lightPosition"), 1, &capLight[0]);
 	glUniformMatrix4fv(glGetUniformLocation(program, "lightMatrix"), 1, GL_FALSE, &lightMatrix[0][0]);
 }
@@ -2805,6 +2810,7 @@ int main(void)
 		if (now - fpsTimer >= 1.0) {
 			float fps = float(fpsFrames / (now - fpsTimer));
 			std::string mode = usePathTracing ? "ray traced + path traced" : useTracedReflections ? "OpenGL + ray traced" : "OpenGL";
+			mode += softShadows ? " | Soft shadows (H)" : " | Hard shadows (H)";
 			std::string title = std::string(kWindowTitle) + " | " + mode + " | " + std::to_string(int(fps + 0.5f)) + " FPS";
 			glfwSetWindowTitle(window, title.c_str());
 			fpsTimer = now;

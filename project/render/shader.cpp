@@ -34,7 +34,23 @@ GLuint LoadShadersFromFile(const char *vertex_file_path, const char *fragment_fi
 	if (FragmentShaderStream.is_open())
 	{
 		std::stringstream sstr;
-		sstr << FragmentShaderStream.rdbuf();
+		// Expand one level of quoted includes relative to the fragment shader.
+		const std::string path(fragment_file_path);
+		const std::string directory = path.substr(0, path.find_last_of("/\\") + 1);
+		std::string line;
+		while (std::getline(FragmentShaderStream, line)) {
+			if (line.compare(0, 10, "#include \"") == 0) {
+				const std::string file = directory + line.substr(10, line.find('"', 10) - 10);
+				std::ifstream included(file);
+				if (!included) {
+					std::cerr << "Shader include not found " << file << std::endl;
+					return 0;
+				}
+				sstr << included.rdbuf() << '\n';
+			} else {
+				sstr << line << '\n';
+			}
+		}
 		FragmentShaderCode = sstr.str();
 		FragmentShaderStream.close();
 	}
